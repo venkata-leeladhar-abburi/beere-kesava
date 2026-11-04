@@ -56,6 +56,50 @@ export const applyDiscount = (line: SaleLine, mode: DiscountMode, value: number)
   soldPrice: discountedPrice(line.originalPrice, mode, value),
 });
 
+/** How two saree ids are compared — a tag typed in lower case is the same piece. */
+export const sameSareeKey = (id: string) => id.trim().toLowerCase();
+
+/**
+ * Adds `incoming` to the basket, dropping any saree already on it (or repeated
+ * within `incoming`). Run inside the state updater, against the basket as it
+ * is at that moment: two scans of one barcode both pass the pre-lookup check
+ * against the same stale basket, so this is the check that actually holds.
+ * Compares the resolved saree id, which also catches an old tag code and its
+ * current code naming the same piece.
+ */
+export function mergeIntoCart(
+  prev: SaleLine[],
+  incoming: SaleLine[]
+): { lines: SaleLine[]; duplicates: string[] } {
+  const seen = new Set(prev.map((l) => sameSareeKey(l.id)));
+  const lines = [...prev];
+  const duplicates: string[] = [];
+  for (const l of incoming) {
+    const key = sameSareeKey(l.id);
+    if (seen.has(key)) duplicates.push(l.id);
+    else {
+      seen.add(key);
+      lines.push(l);
+    }
+  }
+  return { lines, duplicates };
+}
+
+/** Ids that appear more than once on the basket, each named once. */
+export function duplicateSareeIds(lines: Pick<SaleLine, "id">[]): string[] {
+  const seen = new Set<string>();
+  const dups = new Map<string, string>();
+  for (const l of lines) {
+    const key = sameSareeKey(l.id);
+    if (seen.has(key)) dups.set(key, l.id);
+    else seen.add(key);
+  }
+  return [...dups.values()];
+}
+
+/** The basket with every repeat of a saree removed, first copy kept. */
+export const dedupeCart = (lines: SaleLine[]): SaleLine[] => mergeIntoCart([], lines).lines;
+
 export const cartTotal = (lines: SaleLine[]) => lines.reduce((sum, l) => sum + l.soldPrice, 0);
 
 export const cartOriginalTotal = (lines: SaleLine[]) =>

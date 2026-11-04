@@ -4,6 +4,9 @@ import {
   allocateByWeight,
   billDiscountAmount,
   billTotal,
+  dedupeCart,
+  duplicateSareeIds,
+  mergeIntoCart,
   gstBreakdown,
   gstIssue,
   isValidGstin,
@@ -183,5 +186,40 @@ describe("the bill after a dropped connection", () => {
     const bill = snapshotBill([rec("A", 2000)], cash);
     expect(bill.billDiscount).toBeUndefined();
     expect(bill.gst).toBeUndefined();
+  });
+});
+
+describe("duplicate sarees on one bill", () => {
+  it("mergeIntoCart drops a saree already on the basket", () => {
+    const { lines, duplicates } = mergeIntoCart(
+      [line("NA-EXOL-002-07", 9400)],
+      [line("NA-EXOL-002-07", 9400), line("NA-EXOL-002-08", 9400)]
+    );
+    expect(lines.map((l) => l.id)).toEqual(["NA-EXOL-002-07", "NA-EXOL-002-08"]);
+    expect(duplicates).toEqual(["NA-EXOL-002-07"]);
+  });
+
+  it("two lookups of one barcode landing back to back add it once", () => {
+    // Both scans passed the pre-lookup check against the same empty basket.
+    let cart: SaleLine[] = [];
+    cart = mergeIntoCart(cart, [line("NA-EXOL-002-07", 9400)]).lines;
+    cart = mergeIntoCart(cart, [line("NA-EXOL-002-07", 9400)]).lines;
+    expect(cart).toHaveLength(1);
+  });
+
+  it("ignores case and stray spaces, and repeats within one batch", () => {
+    const { lines, duplicates } = mergeIntoCart(
+      [],
+      [line("na-exol-002-07 ", 9400), line("NA-EXOL-002-07", 9400)]
+    );
+    expect(lines).toHaveLength(1);
+    expect(duplicates).toEqual(["NA-EXOL-002-07"]);
+  });
+
+  it("duplicateSareeIds names each repeated saree once; dedupeCart keeps the first", () => {
+    const cart = [line("A", 100), line("B", 200), line("A", 100), line("A", 100)];
+    expect(duplicateSareeIds(cart)).toEqual(["A"]);
+    expect(duplicateSareeIds([line("A", 1), line("B", 2)])).toEqual([]);
+    expect(dedupeCart(cart).map((l) => l.id)).toEqual(["A", "B"]);
   });
 });

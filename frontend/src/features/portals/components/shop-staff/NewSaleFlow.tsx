@@ -37,6 +37,10 @@ import {
   normalizeGstin,
   toBillGst,
   snapshotBill,
+  mergeIntoCart,
+  duplicateSareeIds,
+  dedupeCart,
+  sameSareeKey,
   NO_BILL_DISCOUNT,
   NO_GST,
   type SaleLine,
@@ -322,16 +326,44 @@ export function NewSaleFlow() {
     }
   };
 
+  // The basket as of the latest render — read after an await, where `cart`
+  // from the closure is the basket as it was when the scan started.
+  const cartRef = useRef(cart);
+  cartRef.current = cart;
+  // Ids being looked up right now. A camera reading one barcode twice, a
+  // double tap or Enter + the Add button all start a second lookup of the
+  // same piece before the first has landed on the basket.
+  const lookingUp = useRef(new Set<string>());
+
+  /** Puts resolved sarees on the basket, never the same piece twice. */
+  const addToCart = (lines: SaleLine[]): string[] => {
+    const { lines: next, duplicates } = mergeIntoCart(cartRef.current, lines);
+    cartRef.current = next;
+    // Merged again inside the updater, so even an update queued alongside
+    // this one can never leave a saree on the basket twice.
+    setCart((prev) => mergeIntoCart(prev, lines).lines);
+    return duplicates;
+  };
+
   /** Scan/type path — one saree at a time, and the field clears for the next. */
   const handleScan = async (overrideId?: string) => {
     setScanError(null);
-    const line = await resolveLine(overrideId ?? manualId, cart);
-    if (typeof line === "string") {
-      setScanError(line);
-      return;
+    const raw = overrideId ?? manualId;
+    const key = sameSareeKey(raw);
+    if (key && lookingUp.current.has(key)) return; // the first scan is already adding it
+    if (key) lookingUp.current.add(key);
+    try {
+      const line = await resolveLine(raw, cartRef.current);
+      if (typeof line === "string") {
+        setScanError(line);
+        return;
+      }
+      const [dup] = addToCart([line]);
+      if (dup) setScanError(`${dup} is already on this sale.`);
+      setManualId("");
+    } finally {
+      if (key) lookingUp.current.delete(key);
     }
-    setCart((prev) => [...prev, line]);
-    setManualId("");
   };
 
   /** Stock-table path — every ticked saree is added in one pass. */
@@ -339,12 +371,25 @@ export function NewSaleFlow() {
     setScanError(null);
     const added: SaleLine[] = [];
     const errors: string[] = [];
-    for (const id of ids) {
-      const line = await resolveLine(id, [...cart, ...added]);
-      if (typeof line === "string") errors.push(line);
-      else added.push(line);
+    const claimed: string[] = [];
+    try {
+      for (const id of ids) {
+        const key = sameSareeKey(id);
+        if (key && lookingUp.current.has(key)) continue;
+        if (key) {
+          lookingUp.current.add(key);
+          claimed.push(key);
+        }
+        const line = await resolveLine(id, [...cartRef.current, ...added]);
+        if (typeof line === "string") errors.push(line);
+        else added.push(line);
+      }
+    } finally {
+      for (const key of claimed) lookingUp.current.delete(key);
     }
-    if (added.length > 0) setCart((prev) => [...prev, ...added]);
+    if (added.length > 0) {
+      for (const dup of addToCart(added)) errors.push(`${dup} is already on this sale.`);
+    }
     if (errors.length > 0) setScanError(errors.join(" "));
   };
 
@@ -980,6 +1025,20 @@ export function NewSaleFlow() {
                 setSubmitError(`Payment: ${paymentProblem}`);
                 return;
               }
+              // The same saree twice on one bill would be charged twice but
+              // recorded once — the server treats the repeat as a resend of
+              // the first. Take the extra copy off and have the total and
+              // payment checked again, since both were worked out with it.
+              const repeated = duplicateSareeIds(cart);
+              if (repeated.length > 0) {
+                setCart(dedupeCart(cart));
+                if (splitPay) setSplitRows([]);
+                setSubmitError(
+                  `${repeated.join(", ")} ${repeated.length > 1 ? "were" : "was"} on this sale twice — ` +
+                    `the extra copy has been removed. Check the total and payment, then confirm again.`
+                );
+                return;
+              }
               // A bill is written one saree at a time, so starting one with
               // no connection at all only gets part of it recorded. Say so
               // before anything is written rather than after.
@@ -1103,6 +1162,10 @@ export function NewSaleFlow() {
                       ...(tax ? { gstRate: tax.rate, gstAmount: lineGst, customerGstin } : {}),
                     });
                     recorded.push(line.id);
+                    // A sale already on this bill — the server hands back the
+                    // first write for a repeat of (bill, saree) — is never
+                    // printed or charged a second time.
+                    if (recordedLines.current.some((r) => r.saleRef === sale.saleRef)) continue;
                     recordedLines.current.push({
                       line,
                       saleRef: sale.saleRef,
