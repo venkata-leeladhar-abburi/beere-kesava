@@ -9,7 +9,7 @@ import { resolveAssetUrl } from "@/shared/api/uploads";
 import { pieceCodeFromLineCode, computeFinalAmount, returnedPieceSet } from "@/features/suppliers";
 import { useAuthGate } from "@/contexts/AuthContext";
 import { useFinishing } from "@/features/finishing";
-import { useSales, type UnifiedSaree } from "@/features/customers";
+import { isSold, useSales, type UnifiedSaree } from "@/features/customers";
 import type { WeaverSareeRow } from "./types";
 
 /**
@@ -40,7 +40,15 @@ export function useExternalPurchaseRows(enabled: boolean): {
   // pickable again) as if it never left. useWeaverSareeRows.ts already
   // computes both correctly for production sarees the same way.
   const { dispatches } = useFinishing();
-  const { soldSareeIds } = useSales();
+  const { sarees, soldSareeIds } = useSales();
+  // SalesContext already resolves every external piece against its latest
+  // sale, customer return and wholesale dispatch — reuse that verdict rather
+  // than calling every piece "unsold", which kept sold pieces showing as
+  // "With Us" stock.
+  const resolvedById = useMemo(
+    () => new Map(sarees.filter((s) => s.origin === "external").map((s) => [s.sareeId, s])),
+    [sarees]
+  );
   const dispatchedSareeIds = useMemo(
     () => new Set(dispatches.flatMap((d) => d.sareeIds)),
     [dispatches]
@@ -64,10 +72,10 @@ export function useExternalPurchaseRows(enabled: boolean): {
       isLoading,
       isError,
       rows: (data ?? []).flatMap((p) =>
-        purchaseRows(p, dispatchedSareeIds, wholesaleSareeIds, soldSareeIds)
+        purchaseRows(p, dispatchedSareeIds, wholesaleSareeIds, soldSareeIds, resolvedById)
       ),
     }),
-    [data, isLoading, isError, dispatchedSareeIds, wholesaleSareeIds, soldSareeIds]
+    [data, isLoading, isError, dispatchedSareeIds, wholesaleSareeIds, soldSareeIds, resolvedById]
   );
 }
 
@@ -75,7 +83,8 @@ function purchaseRows(
   p: BackendPurchase,
   dispatchedSareeIds: Set<string>,
   wholesaleSareeIds: Set<string>,
-  soldSareeIds: Set<string>
+  soldSareeIds: Set<string>,
+  resolvedById: Map<string, UnifiedSaree>
 ): WeaverSareeRow[] {
   const supplier = p.supplier?.name ?? p.supplierName ?? "—";
   const location =
@@ -114,6 +123,7 @@ function purchaseRows(
         dispatchedSareeIds,
         wholesaleSareeIds,
         soldSareeIds,
+        resolvedById,
       });
     });
   });
@@ -133,6 +143,7 @@ function pieceRow({
   dispatchedSareeIds,
   wholesaleSareeIds,
   soldSareeIds,
+  resolvedById,
 }: {
   p: BackendPurchase;
   line: BackendPurchaseSareeLine;
@@ -147,11 +158,13 @@ function pieceRow({
   dispatchedSareeIds: Set<string>;
   wholesaleSareeIds: Set<string>;
   soldSareeIds: Set<string>;
+  resolvedById: Map<string, UnifiedSaree>;
 }): WeaverSareeRow {
   const sareeId = pieceCodeFromLineCode(line.code, pieceNo);
   const purchaseDate = p.date?.split("T")[0] ?? null;
+  const resolved = resolvedById.get(sareeId);
 
-  const stock: UnifiedSaree = {
+  const fallback: UnifiedSaree = {
     sareeId,
     origin: "external",
     purchaseId: p.id,
@@ -168,8 +181,8 @@ function pieceRow({
     costPrice: price,
     sellPercent,
     finalAmount: computeFinalAmount(price, sellPercent, 1),
-    // A returned piece is no longer ours to sell; everything else is
-    // outstanding stock until a sale is recorded against it.
+    // Only used until SalesContext has loaded — outstanding stock until a
+    // sale is seen against it.
     status: "unsold",
     sale: null,
     ret: null,
@@ -177,6 +190,17 @@ function pieceRow({
       ? Math.max(0, Math.floor((Date.now() - new Date(purchaseDate).getTime()) / 86_400_000))
       : 0,
   };
+  // Keep this table's own supplier/price columns, but take the sale status
+  // (sold, customer-returned, wholesale) from the resolved piece.
+  const stock: UnifiedSaree = resolved
+    ? {
+        ...fallback,
+        status: resolved.status,
+        returnedToSupplier: resolved.returnedToSupplier,
+        sale: resolved.sale,
+        ret: resolved.ret,
+      }
+    : fallback;
 
   return {
     sareeId,
@@ -209,7 +233,9 @@ function pieceRow({
     // stayed pickable) here as if it never left.
     dispatched: dispatchedSareeIds.has(sareeId),
     wholesaleDispatched: wholesaleSareeIds.has(sareeId),
-    sold: soldSareeIds.has(sareeId),
+    // The resolved status knows about a customer return that restocked the
+    // piece; the bare sale-id set doesn't, so it's only the fallback.
+    sold: resolved ? isSold(resolved) : soldSareeIds.has(sareeId),
     stock,
     ownerKind: null,
     ownerId: null,

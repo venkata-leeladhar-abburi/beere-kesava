@@ -187,23 +187,24 @@ export function ExternalSareesTable({
     {
       id: "pieceStatus",
       header: "Status",
-      accessor: (r) => (r.external?.returned ? "Returned" : "With Us"),
+      accessor: (r) => pieceStatusOf(r).label,
       priority: 1,
       cell: (_v, r) => {
-        const returned = r.external?.returned ?? false;
+        const s = pieceStatusOf(r);
         return (
           <span
+            title={s.title}
             style={{
               fontSize: 11,
               fontWeight: 700,
               whiteSpace: "nowrap" as const,
               borderRadius: 6,
               padding: "3px 8px",
-              color: returned ? "#C0392B" : "#1E6640",
-              background: returned ? "rgba(192,57,43,0.08)" : "rgba(30,102,64,0.08)",
+              color: s.color,
+              background: s.bg,
             }}
           >
-            {returned ? "Returned to Supplier" : "With Us"}
+            {s.label}
           </span>
         );
       },
@@ -398,4 +399,27 @@ export function ExternalSareesTable({
       </div>
     </div>
   );
+}
+
+/** Where a purchased piece stands now: sent back to the supplier, sold (at the
+ *  counter or on a wholesale dispatch), dispatched to the shop, or still with us. */
+function pieceStatusOf(r: WeaverSareeRow): {
+  label: string;
+  color: string;
+  bg: string;
+  title?: string;
+} {
+  if (r.external?.returned)
+    return { label: "Returned to Supplier", color: "#C0392B", bg: "rgba(192,57,43,0.08)" };
+  if (r.sold || r.wholesaleDispatched) {
+    const sale = r.stock?.sale;
+    return {
+      label: "Sold",
+      color: "#69635E",
+      bg: "rgba(105,99,94,0.10)",
+      title: sale ? `${sale.saleRef} · ${sale.date} · ${sale.customer}` : undefined,
+    };
+  }
+  if (r.dispatched) return { label: "Dispatched", color: "#6E0F2D", bg: "rgba(110,15,45,0.08)" };
+  return { label: "With Us", color: "#1E6640", bg: "rgba(30,102,64,0.08)" };
 }

@@ -150,7 +150,8 @@ export function useInventoryPageState() {
     // finishing and land straight on "ready for dispatch". A piece already sent
     // back to the supplier is no longer ours and is left out entirely.
     externalRows.forEach((r) => {
-      if (r.external?.returned) return;
+      // Sold at the counter or wholesale: it has left the shelf as well.
+      if (r.external?.returned || r.sold) return;
       list.push({
         id: r.sareeId,
         designCode: "—",

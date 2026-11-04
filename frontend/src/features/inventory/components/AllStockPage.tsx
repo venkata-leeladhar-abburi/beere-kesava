@@ -97,11 +97,11 @@ function externalToStockSaree(r: WeaverSareeRow, index: number): StockSaree {
     qcDate: r.stock?.purchaseDate ? formatQcDate(r.stock.purchaseDate) : "—",
     design: "—",
     sareeType: r.sareeTypeName || "—",
-    // A purchased piece stands in stock until it is sold; the ledger has no
-    // sale against it, so it is available by definition here.
-    status: "available",
-    saleRef: null,
-    customer: null,
+    // A purchased piece stands in stock until it is sold — the ledger has no
+    // sale against it, so the sale comes from the row's resolved status.
+    status: r.sold ? "sold" : "available",
+    saleRef: r.sold ? (r.stock?.sale?.saleRef ?? null) : null,
+    customer: r.sold ? (r.stock?.sale?.customer ?? null) : null,
     assignedBy: null,
     assignedAt: null,
     supplier: r.stock?.supplier ?? null,

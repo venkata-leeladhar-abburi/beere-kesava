@@ -172,10 +172,12 @@ export function WeaverSareesSection({
         return r.qcStatus === "defective";
       case "finishing":
         return r.finishingStatus === "completed";
+      // External pieces now carry their real sale status (useExternalPurchaseRows),
+      // so a sold purchased saree shows here too.
       case "sold":
-        return r.stock !== null && r.stock.origin !== "external" && isSold(r.stock);
+        return r.stock !== null && isSold(r.stock);
       case "outstanding":
-        return r.stock !== null && r.stock.origin !== "external" && isOutstanding(r.stock);
+        return r.stock !== null && isOutstanding(r.stock);
       case "shortage":
         return (
           !!r.bulkOrderLabel && (r.qcStatus === "defective" || r.finishingStatus === "rejected")
