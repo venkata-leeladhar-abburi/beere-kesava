@@ -429,7 +429,16 @@ export default tseslint.config(
    */
   {
     files: ["src/features/**/*.tsx"],
-    ignores: ["**/*.test.tsx", "**/*.spec.tsx"],
+    // `*Document.tsx` is a printable A4 document (design-system/07-DOCUMENTS.md
+    // Part J), not a screen. It must use a raw <table> with a real <thead>:
+    // that is the only thing print.css can render as `table-header-group`, and
+    // therefore the only way a column header reprints at the top of each
+    // printed page. <DataTable> is a screen component with its own virtualised
+    // scroll container and cannot paginate onto paper. shared/ui/document/** is
+    // already exempt from the window.print() rule below for the same reason;
+    // this extends the same carve-out to documents that live beside the feature
+    // whose data they print.
+    ignores: ["**/*.test.tsx", "**/*.spec.tsx", "**/*Document.tsx"],
     rules: {
       "no-restricted-syntax": [
         "warn",

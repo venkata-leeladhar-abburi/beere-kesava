@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { motion, AnimatePresence } from "motion/react";
+import { toast } from "sonner";
 import {
   ChevronDown,
   ChevronRight,
@@ -20,13 +21,31 @@ import {
   useSales,
   type SupplierRollup,
 } from "@/features/customers";
-import { Empty, ExportBtn, Pill, SectionCard, exportCsv, inr, tdMono } from "./primitives";
+import {
+  Empty,
+  ExportBtn,
+  Pill,
+  ReportActions,
+  SectionCard,
+  exportCsv,
+  inr,
+  tdMono,
+} from "./primitives";
 import type { AgeKey } from "./primitives";
 import { DrilldownTabs, SareeDetailTable } from "./SareeDetailTable";
 import { Button, Select, SelectItem } from "../../../../shared/ui/primitives";
 import { DataTable, type ColumnDef } from "../../../../shared/ui/data";
-import { EntityCode } from "@/shared/ui/domain";
+import { EntityCode, useDataAccess } from "@/shared/ui/domain";
 import { Pagination, usePagination } from "../../../../shared/ui/DataPagination";
+import { useDocument } from "@/shared/ui/document";
+import {
+  ALL_LABEL,
+  buildExternalOutstandingReport,
+  listedUnsold,
+  type ReportFilters,
+} from "./externalOutstandingReport";
+import { downloadExternalOutstandingWorkbook } from "./externalOutstandingWorkbook";
+import { ExternalOutstandingDocument } from "./ExternalOutstandingDocument";
 
 const ALL = "__all__";
 
@@ -93,6 +112,103 @@ export function ExternalOutstanding({
   const unconfirmedPaid = all.filter((p) => p.paidWithoutRecord);
   const unconfirmedPaidAmt = unconfirmedPaid.reduce((a, p) => a + p.paidAmount, 0);
 
+  // ── Download / print ──────────────────────────────────────────────────────
+  // Built from `rows`, not `all`: `rows` is exactly what the screen is
+  // listing, so a file or a printout can never contain a purchase the client
+  // cannot see on screen, or miss one they can. The filters are printed on
+  // every sheet so a file found later still says what it covers.
+  const showCost = useDataAccess("cost");
+  const { print } = useDocument();
+  const [exporting, setExporting] = useState(false);
+
+  const reportFilters: ReportFilters = {
+    supplier: supplierFilter === ALL ? ALL_LABEL.supplier : supplierFilter,
+    purchase: purchaseFilter === ALL ? ALL_LABEL.purchase : purchaseFilter,
+    ageing: ageFilter === "all" ? ALL_LABEL.ageing : `${ageFilter} days`,
+    search: search.trim(),
+  };
+
+  const buildReport = () =>
+    buildExternalOutstandingReport({ purchases: rows, filters: reportFilters, showCost });
+
+  async function handleDownloadExcel() {
+    if (exporting) return;
+    setExporting(true);
+    const toastId = toast.loading("Building your Excel file…");
+    try {
+      const report = buildReport();
+      await downloadExternalOutstandingWorkbook(report);
+      toast.success(
+        `Downloaded — ${report.totals.purchases} ${report.totals.purchases === 1 ? "purchase" : "purchases"}, ` +
+          `${report.totals.unsold} sarees outstanding.`,
+        { id: toastId }
+      );
+    } catch (err) {
+      console.error("[external-outstanding] Excel export failed", err);
+      toast.error("Couldn't build the Excel file.", {
+        id: toastId,
+        description: "Try the CSV export instead, or narrow the filters and try again.",
+      });
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  function handleExportCsv() {
+    exportCsv("outstanding-external-purchases.csv", [
+      [
+        "Purchase ID",
+        "Supplier",
+        "Location",
+        "Invoice No",
+        "GST No",
+        "Purchase Date",
+        "Bill Amount",
+        "Returns Credit",
+        "Paid",
+        "Paid Recorded",
+        "Bill Due",
+        "Sarees Bought",
+        "Sold",
+        "Unsold",
+        "Customer Returns",
+        "Returned to Supplier",
+        "Unsold Cost",
+        "Unsold Sale Value",
+        "Refund Value",
+        // The codes are why the client opens this file at all, so the CSV
+        // carries them too rather than only the bill-level counts.
+        "Outstanding Saree Codes",
+      ],
+      ...rows.map((p) => [
+        p.id,
+        p.supplier,
+        p.location,
+        p.invoiceNumber,
+        p.gstNumber,
+        p.date,
+        p.billAmount,
+        p.creditedAmount,
+        p.paidAmount,
+        p.paidWithoutRecord ? "No — marked paid, no payment recorded" : "Yes",
+        p.dueAmount,
+        boughtCount(p),
+        p.soldCount,
+        listedUnsold(p),
+        p.returnedCount,
+        p.supplierReturnedCount,
+        p.unsoldCost,
+        p.unsoldValue,
+        p.refundValue,
+        p.unsoldSarees.map((s) => s.sareeId).join(" | "),
+      ]),
+    ]);
+  }
+
+  function handlePrint() {
+    print(<ExternalOutstandingDocument report={buildReport()} />);
+  }
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
       <SectionCard
@@ -100,53 +216,11 @@ export function ExternalOutstanding({
         title="External Purchases — Outstanding by Purchase"
         subtitle="Every purchase from every supplier, showing the sarees still unsold from that bill, the bill amount still due, any sarees returned by customers after a sale, and any sent back to the supplier."
         actions={
-          <ExportBtn
-            onClick={() =>
-              exportCsv("outstanding-external-purchases.csv", [
-                [
-                  "Purchase ID",
-                  "Supplier",
-                  "Location",
-                  "Invoice No",
-                  "GST No",
-                  "Purchase Date",
-                  "Bill Amount",
-                  "Returns Credit",
-                  "Paid",
-                  "Paid Recorded",
-                  "Bill Due",
-                  "Sarees Bought",
-                  "Sold",
-                  "Unsold",
-                  "Customer Returns",
-                  "Returned to Supplier",
-                  "Unsold Cost",
-                  "Unsold Sale Value",
-                  "Refund Value",
-                ],
-                ...all.map((p) => [
-                  p.id,
-                  p.supplier,
-                  p.location,
-                  p.invoiceNumber,
-                  p.gstNumber,
-                  p.date,
-                  p.billAmount,
-                  p.creditedAmount,
-                  p.paidAmount,
-                  p.paidWithoutRecord ? "No — marked paid, no payment recorded" : "Yes",
-                  p.dueAmount,
-                  boughtCount(p),
-                  p.soldCount,
-                  p.unsoldCount,
-                  p.returnedCount,
-                  p.supplierReturnedCount,
-                  p.unsoldCost,
-                  p.unsoldValue,
-                  p.refundValue,
-                ]),
-              ])
-            }
+          <ReportActions
+            onDownloadExcel={() => void handleDownloadExcel()}
+            onExportCsv={handleExportCsv}
+            onPrint={handlePrint}
+            busy={exporting}
           />
         }
       >

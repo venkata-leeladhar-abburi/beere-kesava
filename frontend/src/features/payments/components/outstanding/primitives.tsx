@@ -1,5 +1,5 @@
 import React from "react";
-import { Download, Package, type LucideIcon } from "lucide-react";
+import { Download, FileSpreadsheet, Package, Printer, type LucideIcon } from "lucide-react";
 import { T, F } from "../../theme";
 import { ageBucket } from "@/features/customers";
 import { useDownloadsAllowed } from "../../../../shared/ui/DownloadAccess";
@@ -315,18 +315,75 @@ export function exportCsv(filename: string, rows: (string | number)[][]) {
   URL.revokeObjectURL(url);
 }
 
+/** Shared skin for an action button sitting on the dark SectionCard band. */
+const BAND_BTN =
+  "bg-[rgba(255,255,255,0.14)] hover:bg-[rgba(255,255,255,0.25)] text-[#FFFDF9] " +
+  "border border-[rgba(255,255,255,0.25)] rounded-xl font-bold shadow-sm transition-all";
+
+/** The same button, filled — for the one action that is the obvious default. */
+const BAND_BTN_SOLID =
+  "bg-[#FFFDF9] hover:bg-[#FFFFFF] text-[#6E0F2D] border border-[#FFFDF9] " +
+  "rounded-xl font-bold shadow-md transition-all";
+
 export function ExportBtn({ onClick }: { onClick: () => void }) {
   // Single choke point for every CSV export on this page.
   if (!useDownloadsAllowed()) return null;
   return (
-    <Button
-      variant="ghost"
-      size="sm"
-      iconLeft={Download}
-      onClick={onClick}
-      className="bg-[rgba(255,255,255,0.14)] hover:bg-[rgba(255,255,255,0.25)] text-[#FFFDF9] border border-[rgba(255,255,255,0.25)] rounded-xl font-bold shadow-sm transition-all"
-    >
+    <Button variant="ghost" size="sm" iconLeft={Download} onClick={onClick} className={BAND_BTN}>
       Export CSV
     </Button>
+  );
+}
+
+/**
+ * Download / Print toolbar for a report section.
+ *
+ * Excel is the filled button because it is what the client actually asks for;
+ * CSV stays available for anything that needs to be re-imported, and Print is
+ * separate because it is not a download and is NOT gated — a role that may
+ * not take files out of the system may still print a stock-check sheet, which
+ * is how useDocument() already treats the distinction.
+ */
+export function ReportActions({
+  onDownloadExcel,
+  onExportCsv,
+  onPrint,
+  busy = false,
+}: {
+  onDownloadExcel: () => void;
+  onExportCsv: () => void;
+  onPrint: () => void;
+  busy?: boolean;
+}) {
+  const downloadsAllowed = useDownloadsAllowed();
+  return (
+    <div className="flex items-center gap-1.5 sm:gap-2.5 flex-wrap">
+      {downloadsAllowed && (
+        <>
+          <Button
+            variant="ghost"
+            size="sm"
+            iconLeft={FileSpreadsheet}
+            onClick={onDownloadExcel}
+            disabled={busy}
+            className={BAND_BTN_SOLID}
+          >
+            {busy ? "Preparing…" : "Download Excel"}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            iconLeft={Download}
+            onClick={onExportCsv}
+            className={BAND_BTN}
+          >
+            CSV
+          </Button>
+        </>
+      )}
+      <Button variant="ghost" size="sm" iconLeft={Printer} onClick={onPrint} className={BAND_BTN}>
+        Print
+      </Button>
+    </div>
   );
 }

@@ -32,6 +32,12 @@ import {
 } from "./shared/ui/document";
 import { toPaise } from "./lib/gst";
 import { SareeTagPreview, SareeTagSheet } from "./features/weavers";
+import { ExternalOutstandingDocument } from "./features/payments/components/outstanding/ExternalOutstandingDocument";
+import {
+  ALL_LABEL,
+  buildExternalOutstandingReport,
+} from "./features/payments/components/outstanding/externalOutstandingReport";
+import type { PurchaseOutstanding, UnifiedSaree } from "./features/customers";
 import { GrnLabelSheet } from "./features/portals";
 
 const items: InvoiceLineItem[] = [
@@ -544,35 +550,157 @@ async function verifyBulkTags() {
   };
 }
 
+// `?doc=outstanding` — the A4 LANDSCAPE stock-check sheet. The only landscape
+// document in the app, so this entry is also how the `bk-landscape` named
+// @page is checked: `?doc=outstanding&print` renders the real print path.
+// Enough rows to force a page break, which is the thing that actually has to
+// be looked at (repeating <thead>, no row sliced in half).
+const outstandingSaree = (sareeId: string, o: Partial<UnifiedSaree> = {}): UnifiedSaree => ({
+  sareeId,
+  origin: "external",
+  purchaseId: "EXT-MASFASHIONS-033-001",
+  supplier: "MAS FASHIONS",
+  invoiceNumber: "4899",
+  batchId: null,
+  designCode: "DSN-4412",
+  sareeTypeCode: "SSS-07",
+  sareeTypeName: "Soft Silk · Contrast Pallu",
+  weight: "650g",
+  qcDate: "2026-10-18",
+  costPrice: 680,
+  sellPercent: 25,
+  finalAmount: 1500,
+  status: "unsold",
+  sale: null,
+  ret: null,
+  ageDays: 18,
+  ...o,
+});
+
+const outstandingPurchases: PurchaseOutstanding[] = [
+  {
+    id: "EXT-MASFASHIONS-033-001",
+    supplier: "MAS FASHIONS",
+    location: "BANGALORE, KARNATAKA",
+    date: "2026-10-18",
+    invoiceNumber: "4899",
+    gstNumber: "29AAXFM7287Q1ZP",
+    billAmount: 142581,
+    creditedAmount: 19380,
+    paidAmount: 123201,
+    status: "Paid",
+    sareeCount: 40,
+    sarees: [],
+    unsoldSarees: [],
+    returnedSarees: [],
+    soldCount: 4,
+    unsoldCount: 0,
+    returnedCount: 1,
+    supplierReturnedCount: 28,
+    unsoldValue: 0,
+    unsoldCost: 0,
+    refundValue: 0,
+    dueAmount: 0,
+  },
+  {
+    id: "EXT-SRISAKTHILAKSHMICOLLECTION-005-004",
+    supplier: "SRI SAKTHILAKSHMI COLLECTION",
+    location: "ELAIMPALLI, TAMIL NADU",
+    date: "2026-10-07",
+    invoiceNumber: "696",
+    gstNumber: "33AAEFS2201K1Z9",
+    billAmount: 91600,
+    creditedAmount: 0,
+    paidAmount: 33186,
+    status: "Partial",
+    sareeCount: 24,
+    sarees: [],
+    unsoldSarees: [],
+    returnedSarees: [],
+    soldCount: 3,
+    unsoldCount: 0,
+    returnedCount: 0,
+    supplierReturnedCount: 0,
+    unsoldValue: 0,
+    unsoldCost: 0,
+    refundValue: 0,
+    dueAmount: 58414,
+  },
+].map((p, pi) => {
+  const unsold = Array.from({ length: pi === 0 ? 26 : 18 }, (_, i) =>
+    outstandingSaree(
+      `${p.id.split("-")[1]!.slice(0, 3)}-${p.invoiceNumber}-${String(i + 1).padStart(3, "0")}-01`,
+      {
+        purchaseId: p.id,
+        supplier: p.supplier,
+        invoiceNumber: p.invoiceNumber,
+        ageDays: [12, 44, 77, 132][i % 4]!,
+      }
+    )
+  );
+  const sold = Array.from({ length: p.soldCount }, (_, i) =>
+    outstandingSaree(
+      `${p.id.split("-")[1]!.slice(0, 3)}-${p.invoiceNumber}-S${String(i + 1).padStart(2, "0")}`,
+      {
+        purchaseId: p.id,
+        supplier: p.supplier,
+        invoiceNumber: p.invoiceNumber,
+        status: "retail",
+        sale: {
+          saleRef: `SALE-${1200 + i}`,
+          channel: "retail",
+          date: "12 Jun 2026",
+          customer: ["Lakshmi Stores", "Anitha", "Sree Devi Silks", "Ramesh"][i % 4]!,
+          amount: 1450,
+        },
+      }
+    )
+  );
+  return { ...p, sarees: [...unsold, ...sold], unsoldSarees: unsold };
+}) as PurchaseOutstanding[];
+
+const outstanding = (
+  <ExternalOutstandingDocument
+    report={buildExternalOutstandingReport({
+      purchases: outstandingPurchases,
+      filters: { ...ALL_LABEL, search: "" },
+      showCost: true,
+      now: new Date(2026, 10, 5, 16, 12),
+    })}
+  />
+);
+
 const DOC = new URLSearchParams(location.search).get("doc");
 const activeDoc =
-  DOC === "po"
-    ? purchaseOrder
-    : DOC === "qt"
-      ? quotation
-      : DOC === "dc"
-        ? challan
-        : DOC === "receipt"
-          ? receipt
-          : DOC === "soa"
-            ? statement
-            : DOC === "tag"
-              ? sareeTag
-              : DOC === "tag-weaver"
-                ? weaverTag
-                : DOC === "tags"
-                  ? bothTags
-                  : DOC === "grn"
-                    ? grnLabels
-                    : DOC === "tags-bulk"
-                      ? bulkTags
-                      : DOC === "tags-sheet"
-                        ? bulkSheet
-                        : DOC === "bill"
-                          ? billFor("customer")
-                          : DOC === "bill-admin"
-                            ? billFor("admin")
-                            : invoice;
+  DOC === "outstanding"
+    ? outstanding
+    : DOC === "po"
+      ? purchaseOrder
+      : DOC === "qt"
+        ? quotation
+        : DOC === "dc"
+          ? challan
+          : DOC === "receipt"
+            ? receipt
+            : DOC === "soa"
+              ? statement
+              : DOC === "tag"
+                ? sareeTag
+                : DOC === "tag-weaver"
+                  ? weaverTag
+                  : DOC === "tags"
+                    ? bothTags
+                    : DOC === "grn"
+                      ? grnLabels
+                      : DOC === "tags-bulk"
+                        ? bulkTags
+                        : DOC === "tags-sheet"
+                          ? bulkSheet
+                          : DOC === "bill"
+                            ? billFor("customer")
+                            : DOC === "bill-admin"
+                              ? billFor("admin")
+                              : invoice;
 
 // useDocument() → useDownloadsAllowed() → useAuth(), which throws outside a
 // real <AuthProvider>. The harness has no login flow, so it supplies a

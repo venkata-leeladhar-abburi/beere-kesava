@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { UnifiedSaree } from "@/features/customers";
+import * as XLSX from "xlsx";
 import { ExternalOutstanding } from "./ExternalOutstanding";
 
 vi.mock("@/contexts/AuthContext", async (importOriginal) => {
@@ -119,5 +120,65 @@ describe("ExternalOutstanding — supplier roll-up", () => {
     );
     expect(lines[1]).toBe('"Alpha Silks","2","7","3","2","2","1","1000","6000"');
     expect(lines[2]).toBe('"Beta Weaves","1","1","0","1","0","0","500","2000"');
+  });
+});
+
+describe("ExternalOutstanding — download & print toolbar", () => {
+  let blob: Blob | null;
+
+  beforeEach(() => {
+    blob = null;
+    URL.createObjectURL = vi.fn((b: Blob) => {
+      blob = b;
+      return "blob:test";
+    });
+    URL.revokeObjectURL = vi.fn();
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    vi.spyOn(window, "print").mockImplementation(() => {});
+  });
+
+  it("offers Download Excel, CSV and Print on the report band", () => {
+    render(<ExternalOutstanding sarees={SAREES} search="" ageFilter="all" />);
+    expect(screen.getByRole("button", { name: /download excel/i })).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /^csv$/i }).length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: /print/i })).toBeInTheDocument();
+  });
+
+  it("downloads a four-sheet workbook carrying the outstanding saree codes", async () => {
+    render(<ExternalOutstanding sarees={SAREES} search="" ageFilter="all" />);
+    await userEvent.click(screen.getByRole("button", { name: /download excel/i }));
+    await vi.waitFor(() => expect(blob).not.toBeNull());
+
+    const wb = XLSX.read(new Uint8Array(await blob!.arrayBuffer()), { type: "array" });
+    expect(wb.SheetNames).toEqual(["Summary", "Purchases", "Outstanding Sarees", "Sold Sarees"]);
+
+    const rows = XLSX.utils.sheet_to_json<string[]>(wb.Sheets["Outstanding Sarees"]!, {
+      header: 1,
+      blankrows: false,
+    });
+    // Row 4 is the column header; the codes follow.
+    expect(rows[3]!.slice(0, 2)).toEqual(["Found ✓", "Saree Code"]);
+    expect(rows.slice(4).map((r) => r[1])).toEqual(["A3", "A4", "C1"]);
+  });
+
+  it("puts the outstanding saree codes in the CSV too", async () => {
+    render(<ExternalOutstanding sarees={SAREES} search="" ageFilter="all" />);
+    const csvButtons = screen.getAllByRole("button", { name: /^csv$/i });
+    await userEvent.click(csvButtons[0]!);
+    const lines = (await blob!.text()).split("\n");
+    expect(lines[0]).toContain('"Outstanding Saree Codes"');
+    expect(lines.join("\n")).toContain('"A3 | A4"');
+  });
+
+  it("prints through the isolated document root, not the whole app", async () => {
+    render(<ExternalOutstanding sarees={SAREES} search="" ageFilter="all" />);
+    // useDocument() needs the portal target index.html declares.
+    const root = document.createElement("div");
+    root.id = "document-print-root";
+    document.body.appendChild(root);
+
+    await userEvent.click(screen.getByRole("button", { name: /print/i }));
+    await vi.waitFor(() => expect(root.textContent).toContain("Outstanding Sarees"));
+    expect(root.textContent).toContain("A3");
   });
 });

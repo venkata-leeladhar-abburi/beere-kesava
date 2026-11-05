@@ -100,6 +100,26 @@
   margin: 10mm;
 }
 
+/* A wide report sheet — the external-purchases stock check, whose saree-code
+   table needs more than A4 portrait's 180mm of content width. Same named-page
+   mechanism as the A5 receipt above: the modifier binds the element to its own
+   @page box, so this document prints landscape while every other document in
+   the app keeps the portrait default. `:first` mirrors the portrait rule —
+   page 1 has the full-bleed letterhead and so starts at margin 0, pages 2..n
+   need a real top margin or the table runs into the paper edge. */
+.bk-doc--landscape {
+  width: 297mm;
+  min-height: 210mm;
+  page: bk-landscape;
+}
+@page bk-landscape {
+  size: A4 landscape;
+  margin: 14mm 0 11mm;
+}
+@page bk-landscape:first {
+  margin: 0 0 11mm;
+}
+
 .bk-doc__body {
   padding: 0 15mm 10mm;
   flex: 1;

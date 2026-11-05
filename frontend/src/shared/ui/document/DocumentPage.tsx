@@ -18,13 +18,16 @@ export interface DocumentPageProps extends React.ComponentProps<"div"> {
   /** Page number of m, shown bottom-right — omit on a single-page document. */
   pageInfo?: { page: number; of: number };
   /**
-   * "a4" (default, 210×297mm portrait) or "a5-landscape" (210×148mm) — Part
+   * "a4" (default, 210×297mm portrait), "a5-landscape" (210×148mm) — Part
    * H.5's Payment Receipt is the one document type that doesn't need a full
-   * A4 sheet. Applies a modifier class that print.css binds to a named
-   * `@page` rule, so this document prints at the smaller size on its own
-   * page box rather than a full A4 sheet with the bottom half blank.
+   * A4 sheet — or "a4-landscape" (297×210mm), for a wide report table that
+   * does not fit a portrait sheet without squeezing columns to the point of
+   * wrapping (the external-purchases stock check is the case this exists
+   * for). Applies a modifier class that print.css binds to a named `@page`
+   * rule, so the document prints on its own page box rather than being
+   * re-fitted to a full portrait A4 sheet.
    */
-  size?: "a4" | "a5-landscape";
+  size?: "a4" | "a5-landscape" | "a4-landscape";
 }
 
 export function DocumentPage({
@@ -36,7 +39,15 @@ export function DocumentPage({
   ...props
 }: DocumentPageProps) {
   return (
-    <div className={cn("bk-doc", size === "a5-landscape" && "bk-doc--a5", className)} {...props}>
+    <div
+      className={cn(
+        "bk-doc",
+        size === "a5-landscape" && "bk-doc--a5",
+        size === "a4-landscape" && "bk-doc--landscape",
+        className
+      )}
+      {...props}
+    >
       {band}
       <div className="bk-doc__body">
         {children}
@@ -58,8 +69,10 @@ export function DocumentPage({
   );
 }
 
-/** 210mm at CSS's fixed 96dpi — the sheet's true unscaled width in px. */
+/** 210mm at CSS's fixed 96dpi — a portrait sheet's true unscaled width in px. */
 const SHEET_WIDTH_PX = 793.7;
+/** 297mm at the same 96dpi — an `a4-landscape` sheet. */
+const SHEET_WIDTH_LANDSCAPE_PX = 1122.5;
 
 /**
  * Grey "PDF viewer" backdrop for the screen preview — wrap one or more DocumentPages.
@@ -86,7 +99,13 @@ export function DocumentViewport({
       const cs = getComputedStyle(el);
       const available = el.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
       if (available <= 0) return;
-      setZoom(Math.min(1, Math.floor((available / SHEET_WIDTH_PX) * 1000) / 1000));
+      // Measure against the WIDEST sheet actually inside this viewport, not a
+      // fixed 210mm: a landscape sheet is 297mm, and scaling it by the
+      // portrait constant leaves a third of it off the right-hand edge.
+      const widest = el.querySelector(".bk-doc--landscape")
+        ? SHEET_WIDTH_LANDSCAPE_PX
+        : SHEET_WIDTH_PX;
+      setZoom(Math.min(1, Math.floor((available / widest) * 1000) / 1000));
     };
     measure();
     const ro = new ResizeObserver(measure);
