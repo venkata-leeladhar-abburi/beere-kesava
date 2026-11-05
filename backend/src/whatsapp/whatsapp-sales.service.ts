@@ -92,9 +92,21 @@ export class WhatsAppSalesService {
     file: Express.Multer.File,
     sentById?: string,
     adminFile?: Express.Multer.File,
+    declaredTotal?: number,
   ) {
     if (saleRefs.length === 0) {
       throw new BadRequestException("At least one saleRef is required");
+    }
+    // One bill is one saree once. A ref sent twice would be counted twice in
+    // everything below, and the PDF that came with it has already printed the
+    // piece twice — which is how RETAIL-H-144-001 charged ₹74,046 for
+    // ₹66,338 of sales.
+    const duplicateRefs = saleRefs.filter((ref, i) => saleRefs.indexOf(ref) !== i);
+    if (duplicateRefs.length > 0) {
+      throw new BadRequestException(
+        `Sale ${[...new Set(duplicateRefs)].join(", ")} is on this bill more than once — ` +
+          `the bill was not sent. Raise it again from the sale.`,
+      );
     }
 
     const sales = await this.prisma.saleRecord.findMany({
@@ -126,6 +138,16 @@ export class WhatsAppSalesService {
     // first is the one the bill PDF is named after.
     const billRef = first.saleRef;
     const total = sales.reduce((sum, s) => sum + Number(s.amount), 0);
+    // The PDF is drawn by the till and the server cannot read inside it, so
+    // the till declares the total it printed and it is checked here. A PDF
+    // showing anything other than what was recorded is not sent at all:
+    // the customer's copy and the shop's books have to be the same bill.
+    if (declaredTotal !== undefined && Math.abs(declaredTotal - total) >= 0.01) {
+      throw new BadRequestException(
+        `The bill shows ₹${declaredTotal.toFixed(2)} but the sales on it come to ` +
+          `₹${total.toFixed(2)} — it was not sent. Open the bill on All Sales and send that copy.`,
+      );
+    }
     const pieces = `${sales.length} saree${sales.length === 1 ? "" : "s"}`;
     const payment = billPaymentText(sales);
     const staffName = first.soldBy

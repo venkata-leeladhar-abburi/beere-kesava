@@ -54,6 +54,8 @@ import { RoyalSubTabStrip } from "@/shared/ui/RoyalSubTabStrip";
 import { DocumentViewer, RetailBillDocument, DEFAULT_LETTERHEAD_FIRM } from "@/shared/ui/document";
 import { Money } from "@/shared/ui/domain";
 import { rupees, formatMoney } from "@/lib/domain/money";
+import { toRetailBillDocumentData } from "@/lib/domain/retailBill";
+import { salesApi } from "@/shared/api/sales";
 import { useResponsive } from "@/hooks/useResponsive";
 import {
   ALL,
@@ -1159,6 +1161,24 @@ export function AllSalesPage({ onBack }: { onBack: () => void }) {
  */
 function BillModal({ bill, onClose }: { bill: BillRow; onClose: () => void }) {
   const saleRefs = bill.lines.map((l) => l.saleRef);
+  // The bill as the server rebuilds it from its sales — the same copy the
+  // customer was sent, with the rate each piece was billed at and what came
+  // off it. The rows on this page carry only what was paid, so without this
+  // a reprint showed every line at its net price and no discount at all.
+  // Falls back to those rows while it loads, and if the fetch fails.
+  const [recorded, setRecorded] = React.useState<ReturnType<
+    typeof toRetailBillDocumentData
+  > | null>(null);
+  React.useEffect(() => {
+    let live = true;
+    void salesApi
+      .findBill(bill.billRef)
+      .then((b) => live && setRecorded(toRetailBillDocumentData(b)))
+      .catch(() => live && setRecorded(null));
+    return () => {
+      live = false;
+    };
+  }, [bill.billRef]);
   return (
     <Modal open onOpenChange={(o) => !o && onClose()} size="xl">
       <div style={{ display: "flex", flexDirection: "column", height: "85vh" }}>
@@ -1189,36 +1209,40 @@ function BillModal({ bill, onClose }: { bill: BillRow; onClose: () => void }) {
           documentTitle={`Retail Bill ${bill.billRef}`}
           className="flex-1"
         >
-          <RetailBillDocument
-            billRef={bill.billRef}
-            billDate={fullDate(bill.date)}
-            firm={DEFAULT_LETTERHEAD_FIRM}
-            customerName={bill.customer}
-            customerPhone={bill.customerPhone ?? undefined}
-            customerAddress={bill.customerAddress ?? undefined}
-            lines={bill.lines.map((l) => ({
-              sareeId: l.sareeId,
-              type: l.sareeType,
-              design: l.design ?? undefined,
-              soldPrice: l.taxable,
-            }))}
-            total={bill.total}
-            gst={
-              bill.gstRate !== null
-                ? {
-                    rate: bill.gstRate,
-                    amount: bill.gst,
-                    customerGstin: bill.customerGstin ?? undefined,
-                    sellerGstin: bill.sellerGstin ?? undefined,
-                  }
-                : undefined
-            }
-            paymentMethod={bill.payKey === "none" ? undefined : bill.payKey}
-            paymentRef={bill.payRef ?? undefined}
-            payments={bill.payments.length ? bill.payments : undefined}
-            soldBy={bill.soldBy ?? undefined}
-            saleRefs={saleRefs.length > 1 ? saleRefs : undefined}
-          />
+          {recorded ? (
+            <RetailBillDocument firm={DEFAULT_LETTERHEAD_FIRM} {...recorded} />
+          ) : (
+            <RetailBillDocument
+              billRef={bill.billRef}
+              billDate={fullDate(bill.date)}
+              firm={DEFAULT_LETTERHEAD_FIRM}
+              customerName={bill.customer}
+              customerPhone={bill.customerPhone ?? undefined}
+              customerAddress={bill.customerAddress ?? undefined}
+              lines={bill.lines.map((l) => ({
+                sareeId: l.sareeId,
+                type: l.sareeType,
+                design: l.design ?? undefined,
+                soldPrice: l.taxable,
+              }))}
+              total={bill.total}
+              gst={
+                bill.gstRate !== null
+                  ? {
+                      rate: bill.gstRate,
+                      amount: bill.gst,
+                      customerGstin: bill.customerGstin ?? undefined,
+                      sellerGstin: bill.sellerGstin ?? undefined,
+                    }
+                  : undefined
+              }
+              paymentMethod={bill.payKey === "none" ? undefined : bill.payKey}
+              paymentRef={bill.payRef ?? undefined}
+              payments={bill.payments.length ? bill.payments : undefined}
+              soldBy={bill.soldBy ?? undefined}
+              saleRefs={saleRefs.length > 1 ? saleRefs : undefined}
+            />
+          )}
         </DocumentViewer>
       </div>
     </Modal>

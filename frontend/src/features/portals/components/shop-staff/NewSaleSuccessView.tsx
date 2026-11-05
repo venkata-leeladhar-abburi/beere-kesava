@@ -3,10 +3,12 @@ import { motion } from "motion/react";
 import { Check, Printer, MessageSquare, Plus } from "lucide-react";
 import { toast } from "sonner";
 import { C, F, Card, Btn, HeroHeader } from "./theme";
-import { toBillLine, type SaleLine } from "./sale-cart";
+import type { SaleLine } from "./sale-cart";
 import { legsSummary, type PaymentLeg } from "../../../../lib/domain/salePayment";
 import { isApiError } from "../../../../shared/api/client";
 import { whatsappApi } from "../../../../shared/api/whatsapp";
+import { salesApi } from "../../../../shared/api/sales";
+import { toRetailBillDocumentData } from "../../../../lib/domain/retailBill";
 import {
   DEFAULT_LETTERHEAD_FIRM,
   RetailBillDocument,
@@ -19,7 +21,6 @@ interface NewSaleSuccessViewProps {
   custName: string;
   /** As captured on step 1 — "—" or empty when the walk-in gave no number. */
   phone: string;
-  custAddress?: string;
   /** How the bill is paid — one leg, or one per method on a split. */
   payments: PaymentLeg[];
   total: number;
@@ -48,7 +49,6 @@ export function NewSaleSuccessView({
   lines,
   custName,
   phone,
-  custAddress,
   payments,
   total,
   billDiscount,
@@ -71,30 +71,20 @@ export function NewSaleSuccessView({
     setSending(true);
     const toastId = toast.loading(`Preparing bill ${billRef}…`);
     try {
+      // The bill is drawn from what the server recorded, not from the basket
+      // on this screen. A basket that held a piece the database didn't once
+      // put that piece on a customer's bill and charged for it (bill
+      // RETAIL-H-144-001, ₹74,046 printed against ₹66,338 of sales). Reading
+      // the sales back means the copy that goes out is the copy the shop has.
+      const bill = await salesApi.findBill(billRef);
+      const recorded = toRetailBillDocumentData(bill);
+
       // The same document the Print button shows, rasterised to a PDF for
       // the customer — plus an admin copy that also names each saree's
       // source (weaver, factory loom or supplier), which the customer's
       // copy must never carry.
       const billFor = (copy: "customer" | "admin") => (
-        <RetailBillDocument
-          copy={copy}
-          billRef={billRef}
-          billDate={soldAt.toLocaleDateString("en-IN", {
-            day: "2-digit",
-            month: "short",
-            year: "numeric",
-          })}
-          firm={DEFAULT_LETTERHEAD_FIRM}
-          customerName={custName}
-          customerPhone={phone.trim()}
-          customerAddress={custAddress}
-          lines={lines.map(toBillLine)}
-          total={total}
-          billDiscount={billDiscount}
-          gst={gst}
-          payments={payments}
-          saleRefs={saleRefs}
-        />
+        <RetailBillDocument copy={copy} firm={DEFAULT_LETTERHEAD_FIRM} {...recorded} />
       );
       const pdf = await exportDocumentPdfBlob(billFor("customer"), {
         fileName: billRef,
@@ -105,7 +95,18 @@ export function NewSaleSuccessView({
         title: `Retail Bill ${billRef} (Admin)`,
       });
 
-      const result = await whatsappApi.sendSaleBill(saleRefs, pdf, billRef, adminPdf);
+      // The total is declared with the upload: the server cannot read inside
+      // the PDF, so it checks what this bill says against the sales on it and
+      // refuses to send a copy that disagrees.
+      const result = await whatsappApi.sendSaleBill(
+        // The refs the bill actually has, not the till's list of what it
+        // thought it wrote — one of those once carried the same ref twice.
+        bill.lines.map((l) => l.saleRef),
+        pdf,
+        billRef,
+        adminPdf,
+        recorded.total
+      );
 
       // The backend answers 200 with a FAILED row when AiSensy refused or
       // timed out on the customer's copy. Reporting that as "sent" left the

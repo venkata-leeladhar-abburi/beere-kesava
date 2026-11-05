@@ -28,6 +28,18 @@ export class SalesController {
     return this.salesService.findAllSales(query);
   }
 
+  /**
+   * One counter bill as it was billed. Every copy of a bill — the PDF sent on
+   * WhatsApp, the reprint on All Sales — is rendered from this, so none of
+   * them can show something the sales themselves don't.
+   *
+   * `id` is the bill's id or any saleRef on it.
+   */
+  @Get("bills/:id")
+  findBill(@Param("id") id: string) {
+    return this.salesService.findBill(id);
+  }
+
   @Get(":saleRef")
   findOneSale(@Param("saleRef") saleRef: string) {
     return this.salesService.findOneSale(saleRef);
@@ -69,10 +81,7 @@ export class SalesController {
 
   /** Makes one held return sellable and puts it into shop stock. */
   @Post("returns/:returnRef/restock")
-  sendReturnToInventory(
-    @Param("returnRef") returnRef: string,
-    @Body() body: { actorId?: string },
-  ) {
+  sendReturnToInventory(@Param("returnRef") returnRef: string, @Body() body: { actorId?: string }) {
     return this.salesService.sendReturnToInventory(returnRef, body?.actorId);
   }
 

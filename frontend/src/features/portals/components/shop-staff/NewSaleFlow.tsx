@@ -538,7 +538,6 @@ export function NewSaleFlow() {
         lines={billSnapshot?.lines ?? cart}
         custName={custName}
         phone={phone}
-        custAddress={custAddress}
         payments={billSnapshot?.payments ?? payLegs}
         total={billSnapshot?.total ?? total}
         billDiscount={

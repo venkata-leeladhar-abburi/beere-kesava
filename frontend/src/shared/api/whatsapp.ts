@@ -28,11 +28,21 @@ export const whatsappApi = {
   // those records; only the PDF comes from here.
   /** `adminPdf` is the admin copy (with each saree's source); the admin
    *  team gets it instead of the customer's copy when it is supplied. */
-  sendSaleBill: (saleRefs: string[], pdf: Blob, billRef: string, adminPdf?: Blob) => {
+  /** `billTotal` is the total printed on `pdf`. The server cannot read inside
+   *  the file, so it checks this against the sales on the bill and refuses to
+   *  send a copy that disagrees with what was recorded. */
+  sendSaleBill: (
+    saleRefs: string[],
+    pdf: Blob,
+    billRef: string,
+    adminPdf?: Blob,
+    billTotal?: number
+  ) => {
     const form = new FormData();
     form.append("saleRefs", JSON.stringify(saleRefs));
     form.append("file", pdf, `${billRef}.pdf`);
     if (adminPdf) form.append("adminFile", adminPdf, `${billRef}-admin.pdf`);
+    if (billTotal !== undefined) form.append("billTotal", String(billTotal));
     return apiClient.postForm<SendSaleBillResult>("/whatsapp/send-sale-bill", form, {
       timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
     });

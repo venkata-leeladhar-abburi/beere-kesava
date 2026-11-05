@@ -1236,6 +1236,17 @@ model SaleRecord {
   // the sale was booked to, so a later edit to the firm never rewrites an
   // issued bill.
   sellerGstin    String?
+  // The rate the piece was billed at before any discount, as printed. Kept on
+  // the sale because the bill has to be reproducible: the saree's own
+  // retailPrice moves with repricing, and reading it back later would print a
+  // rate the customer never saw. `amount - gstAmount` is what was actually
+  // charged, so the discount shown is `originalPrice - (amount - gstAmount)`.
+  // Null on rows written before this field, which fall back to the saree's
+  // price as they did then.
+  originalPrice  Decimal?     @db.Decimal(12, 2)
+  // What the discount was called on the bill ("bill discount 18%",
+  // "festival offer"), as printed. Null when nothing came off the rate.
+  discountNote   String?
 
   @@index([sareeId])
   @@index([firmId])

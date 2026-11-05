@@ -257,6 +257,54 @@ export interface ReturnStockItem {
   retailPrice: number | null;
 }
 
+/** One saree on a counter bill, as the bill printed it. */
+export interface RetailBillLine {
+  saleRef: string;
+  sareeId: string;
+  sareeType: string | null;
+  /** Where the piece came from. Printed on the admin copy only. */
+  source: { kind: "weaver" | "factory" | "external"; name: string; detail: string | null } | null;
+  /** The rate before any discount. */
+  rate: number;
+  discount: number;
+  discountNote: string | null;
+  /** What was paid for the piece — GST included when the bill charged it. */
+  amount: number;
+  gstAmount: number;
+  payments: BackendSalePaymentLeg[] | null;
+}
+
+/**
+ * A whole counter bill, rebuilt by the server from its sales — the only
+ * authority on what the shop charged. See salesApi.findBill.
+ */
+export interface RetailBill {
+  billId: string | null;
+  /** The bill's number: its first sale's ref, as printed. */
+  billRef: string;
+  date: string;
+  channel: SalesChannel;
+  customer: { id: string; name: string; phone: string | null; address: string | null };
+  soldBy: string | null;
+  lines: RetailBillLine[];
+  sareeCount: number;
+  /** Before discount. */
+  retailTotal: number;
+  discount: number;
+  /** What the customer paid. */
+  total: number;
+  gst: {
+    rate: number;
+    amount: number;
+    customerGstin: string | null;
+    sellerGstin: string | null;
+  } | null;
+  paymentMethod: string | null;
+  paymentRef: string | null;
+  /** One line per method on a split bill; null on a single-method bill. */
+  payments: BackendSalePaymentLeg[] | null;
+}
+
 export const salesApi = {
   /** POST /sales — record a completed retail or wholesale sale */
   create: async (payload: CreateSalePayload) =>
@@ -284,6 +332,17 @@ export const salesApi = {
   /** GET /sales/:saleRef */
   findOne: async (saleRef: string) =>
     normalizeSale(await apiClient.get<RawSaleRecord>(`/sales/${saleRef}`)),
+
+  /**
+   * GET /sales/bills/:id — one counter bill as it was billed, rebuilt from
+   * its sales. `id` is the bill's id or any saleRef on it.
+   *
+   * Every copy of a bill is drawn from this: the PDF sent to the customer and
+   * the reprint on All Sales. The customer's copy used to be drawn from the
+   * till's own basket, which is how a bill once printed a saree twice and
+   * charged for it while the database held it once.
+   */
+  findBill: (id: string) => apiClient.get<RetailBill>(`/sales/bills/${id}`),
 
   /** POST /sales/returns — record a returned saree */
   createReturn: async (payload: CreateReturnPayload) =>

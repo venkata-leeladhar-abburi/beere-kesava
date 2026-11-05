@@ -1,4 +1,10 @@
-import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from "@nestjs/common";
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from "@nestjs/common";
 import { AuditLogService } from "../audit-log/audit-log.service";
 import { PaginatedResult } from "../common/pagination";
 import {
@@ -8,7 +14,11 @@ import {
   SareeStatus,
   UserRole,
 } from "../generated/prisma/client";
-import { IdGeneratorService, businessSegment, nameSegment } from "../id-generator/id-generator.service";
+import {
+  IdGeneratorService,
+  businessSegment,
+  nameSegment,
+} from "../id-generator/id-generator.service";
 import { NotificationsService } from "../notifications/notifications.service";
 import { loadSareeDetails, type SareeSource } from "./saree-details";
 import { PrismaService } from "../prisma/prisma.service";
@@ -43,6 +53,39 @@ interface BillLine {
   gstAmount: number;
   /** This piece's share of each method on a split bill; null otherwise. */
   payments?: PaymentLeg[] | null;
+}
+
+/**
+ * A whole counter bill, rebuilt from its sales — see findBill. Every copy of
+ * a bill is rendered from this shape, so they cannot disagree with each other
+ * or with what was recorded.
+ */
+export interface RetailBill {
+  billId: string | null;
+  /** The bill's number: its first sale's ref, as printed. */
+  billRef: string;
+  date: Date;
+  channel: SalesChannel;
+  customer: { id: string; name: string; phone: string | null; address: string | null };
+  soldBy: string | null;
+  lines: BillLine[];
+  sareeCount: number;
+  /** Before discount. */
+  retailTotal: number;
+  /** What came off the retail total, per-saree and bill discounts together. */
+  discount: number;
+  /** What the customer paid — GST included when the bill charged it. */
+  total: number;
+  gst: {
+    rate: number;
+    amount: number;
+    customerGstin: string | null;
+    sellerGstin: string | null;
+  } | null;
+  paymentMethod: string | null;
+  paymentRef: string | null;
+  /** One line per method on a split bill; null on a single-method bill. */
+  payments: PaymentLeg[] | null;
 }
 
 /** One method's share of a split payment, as the admin feed carries it. */
@@ -127,7 +170,6 @@ export class SalesService {
     private readonly sareeCodes: SareeCodesService,
   ) {}
 
-
   /**
    * The firm fields a new sale carries, from the active retail-firm rule.
    *
@@ -169,7 +211,9 @@ export class SalesService {
     const hasAmount = dto.gstAmount != null;
     if (!hasRate && !hasAmount) {
       if (dto.customerGstin) {
-        throw new BadRequestException("A customer GSTIN can only be recorded on a sale that charges GST");
+        throw new BadRequestException(
+          "A customer GSTIN can only be recorded on a sale that charges GST",
+        );
       }
       return {};
     }
@@ -197,6 +241,20 @@ export class SalesService {
   }
 
   /**
+   * What the bill printed for this piece, kept so the bill can be reproduced
+   * exactly. The rate is the price before any discount: the saree's own
+   * retailPrice moves with repricing, so reading it back later would print a
+   * rate the customer never saw. Both are null when the counter sent neither,
+   * and a reprint then falls back to the saree's price as it always did.
+   */
+  private billingFields(dto: CreateSaleDto) {
+    return {
+      originalPrice: dto.originalPrice ?? null,
+      discountNote: dto.discountNote?.trim() || null,
+    };
+  }
+
+  /**
    * The payment columns a new sale carries. A single-method sale is its
    * method and reference, exactly as before. A bill paid with several methods
    * sends this saree's share of each as `payments`: the legs must add up to
@@ -219,7 +277,9 @@ export class SalesService {
     const methods = legs.map((l) => l.method);
     const repeated = methods.find((m, i) => methods.indexOf(m) !== i);
     if (repeated) {
-      throw new BadRequestException(`Payment method "${repeated}" is listed twice — enter it once with the full amount`);
+      throw new BadRequestException(
+        `Payment method "${repeated}" is listed twice — enter it once with the full amount`,
+      );
     }
     // Compared in paise: the amounts carry paise once GST is on the bill.
     const paise = (v: number) => Math.round(Number(v) * 100);
@@ -248,7 +308,11 @@ export class SalesService {
       paymentMethod: SPLIT_PAYMENT_METHOD,
       paymentRef: null,
       payments: {
-        create: legs.map((l) => ({ method: l.method, amount: l.amount, reference: l.reference ?? null })),
+        create: legs.map((l) => ({
+          method: l.method,
+          amount: l.amount,
+          reference: l.reference ?? null,
+        })),
       },
     } satisfies Pick<Prisma.SaleRecordCreateInput, "paymentMethod" | "paymentRef" | "payments">;
   }
@@ -307,7 +371,10 @@ export class SalesService {
         include: { dispatch: { select: { type: true, dispatchDate: true } } },
         orderBy: { dispatch: { dispatchDate: "desc" } },
       }),
-      this.prisma.saleRecord.findFirst({ where: { sareeId: dto.sareeId }, orderBy: { date: "desc" } }),
+      this.prisma.saleRecord.findFirst({
+        where: { sareeId: dto.sareeId },
+        orderBy: { date: "desc" },
+      }),
       this.prisma.inventoryRecord.findUnique({ where: { sareeId: dto.sareeId } }),
     ]);
     // Only a WHOLESALE dispatch takes the goods out of the business. A SHOP
@@ -326,7 +393,8 @@ export class SalesService {
         where: { sareeId: dto.sareeId },
         orderBy: { createdAt: "desc" },
       });
-      const backOnShelf = latestReturn?.restocked === true && latestReturn.createdAt > alreadySold.date;
+      const backOnShelf =
+        latestReturn?.restocked === true && latestReturn.createdAt > alreadySold.date;
       if (!backOnShelf) {
         throw new BadRequestException(`Saree ${dto.sareeId} has already been sold`);
       }
@@ -351,14 +419,15 @@ export class SalesService {
     const salePrefix = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
     const saleSegment =
       dto.channel === SalesChannel.WHOLESALE
-        ? customer.code ?? businessSegment(customer.name, "Customer")
-        : customer.code ?? nameSegment(customer.name, "Customer");
+        ? (customer.code ?? businessSegment(customer.name, "Customer"))
+        : (customer.code ?? nameSegment(customer.name, "Customer"));
     // Validated before a sale ref is spent on a bill that would be rejected.
     const gst = await this.gstFields(dto);
     const payment = this.paymentFields(dto);
     const saleRef = await this.idGenerator.nextScoped(salePrefix, saleSegment);
     const sareeStatus = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
     const firmLink = await this.retailFirmLink(dto.channel);
+    const billing = this.billingFields(dto);
 
     await this.prisma.$transaction([
       // Upsert rather than update: this is the first time this sareeId ever
@@ -367,7 +436,8 @@ export class SalesService {
         where: { id: dto.sareeId },
         create: {
           id: dto.sareeId,
-          origin: row.recipientType === "FACTORY_LOOM" || row.factoryLoomId ? "FACTORY_LOOM" : "WEAVER",
+          origin:
+            row.recipientType === "FACTORY_LOOM" || row.factoryLoomId ? "FACTORY_LOOM" : "WEAVER",
           weaverId: row.weaverId,
           factoryLoomId: row.factoryLoomId,
           batchId: row.batchId,
@@ -388,6 +458,7 @@ export class SalesService {
           soldById: dto.actorId,
           billId: dto.billId,
           ...gst,
+          ...billing,
           ...firmLink,
         },
       }),
@@ -398,7 +469,12 @@ export class SalesService {
       // through finishing has no InventoryRecord row yet.
       this.prisma.inventoryRecord.upsert({
         where: { sareeId: dto.sareeId },
-        create: { sareeId: dto.sareeId, status: "SOLD", rawType: "READY_SAREE", batchId: row.batchId },
+        create: {
+          sareeId: dto.sareeId,
+          status: "SOLD",
+          rawType: "READY_SAREE",
+          batchId: row.batchId,
+        },
         update: { status: "SOLD" },
       }),
     ]);
@@ -431,7 +507,14 @@ export class SalesService {
     const pieceNo = Number(match[2]);
     const line = await this.prisma.purchaseSareeLine.findFirst({
       where: { code: match[1] },
-      select: { purchaseId: true, quantity: true, returnedQuantity: true, returnedPieceNos: true, weight: true, color: true },
+      select: {
+        purchaseId: true,
+        quantity: true,
+        returnedQuantity: true,
+        returnedPieceNos: true,
+        weight: true,
+        color: true,
+      },
     });
     if (!line || pieceNo < 1 || pieceNo > line.quantity) return null;
     return { ...line, pieceNo };
@@ -448,16 +531,24 @@ export class SalesService {
     dto: CreateSaleDto,
     piece: NonNullable<Awaited<ReturnType<SalesService["findExternalPiece"]>>>,
   ) {
-    if (returnedPieceSet(piece.quantity, piece.returnedQuantity, piece.returnedPieceNos).has(piece.pieceNo)) {
+    if (
+      returnedPieceSet(piece.quantity, piece.returnedQuantity, piece.returnedPieceNos).has(
+        piece.pieceNo,
+      )
+    ) {
       throw new BadRequestException(`Saree ${dto.sareeId} was returned to the supplier`);
     }
-    const alreadySold = await this.prisma.saleRecord.findFirst({ where: { sareeId: dto.sareeId }, orderBy: { date: "desc" } });
+    const alreadySold = await this.prisma.saleRecord.findFirst({
+      where: { sareeId: dto.sareeId },
+      orderBy: { date: "desc" },
+    });
     if (alreadySold) {
       const latestReturn = await this.prisma.returnRecord.findFirst({
         where: { sareeId: dto.sareeId },
         orderBy: { createdAt: "desc" },
       });
-      const backOnShelf = latestReturn?.restocked === true && latestReturn.createdAt > alreadySold.date;
+      const backOnShelf =
+        latestReturn?.restocked === true && latestReturn.createdAt > alreadySold.date;
       if (!backOnShelf) {
         throw new BadRequestException(`Saree ${dto.sareeId} has already been sold`);
       }
@@ -479,11 +570,12 @@ export class SalesService {
     const salePrefix = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
     const saleSegment =
       dto.channel === SalesChannel.WHOLESALE
-        ? customer.code ?? businessSegment(customer.name, "Customer")
-        : customer.code ?? nameSegment(customer.name, "Customer");
+        ? (customer.code ?? businessSegment(customer.name, "Customer"))
+        : (customer.code ?? nameSegment(customer.name, "Customer"));
     const saleRef = await this.idGenerator.nextScoped(salePrefix, saleSegment);
     const sareeStatus = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
     const firmLink = await this.retailFirmLink(dto.channel);
+    const billing = this.billingFields(dto);
     const weightG = piece.weight ? Number(piece.weight.replace(/g$/i, "")) || null : null;
 
     await this.prisma.$transaction([
@@ -510,6 +602,7 @@ export class SalesService {
           soldById: dto.actorId,
           billId: dto.billId,
           ...gst,
+          ...billing,
           ...firmLink,
         },
       }),
@@ -542,10 +635,7 @@ export class SalesService {
    * apply is the same one the shop sees: it must have been sent to inventory,
    * which is exactly what UNSOLD means for a registered return.
    */
-  private async sellRegisteredSaree(
-    dto: CreateSaleDto,
-    saree: Prisma.SareeGetPayload<object>,
-  ) {
+  private async sellRegisteredSaree(dto: CreateSaleDto, saree: Prisma.SareeGetPayload<object>) {
     if (saree.status !== SareeStatus.UNSOLD) {
       throw new BadRequestException(
         saree.status === SareeStatus.RETURNED
@@ -568,14 +658,15 @@ export class SalesService {
     const salePrefix = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
     const saleSegment =
       dto.channel === SalesChannel.WHOLESALE
-        ? customer.code ?? businessSegment(customer.name, "Customer")
-        : customer.code ?? nameSegment(customer.name, "Customer");
+        ? (customer.code ?? businessSegment(customer.name, "Customer"))
+        : (customer.code ?? nameSegment(customer.name, "Customer"));
     // Validated before a sale ref is spent on a bill that would be rejected.
     const gst = await this.gstFields(dto);
     const payment = this.paymentFields(dto);
     const saleRef = await this.idGenerator.nextScoped(salePrefix, saleSegment);
     const sareeStatus = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
     const firmLink = await this.retailFirmLink(dto.channel);
+    const billing = this.billingFields(dto);
 
     await this.prisma.$transaction([
       this.prisma.saree.update({ where: { id: dto.sareeId }, data: { status: sareeStatus } }),
@@ -590,6 +681,7 @@ export class SalesService {
           soldById: dto.actorId,
           billId: dto.billId,
           ...gst,
+          ...billing,
           ...firmLink,
         },
       }),
@@ -644,20 +736,22 @@ export class SalesService {
     const [details, soldBy] = await Promise.all([
       loadSareeDetails(this.prisma, [dto.sareeId]).then((m) => m.get(dto.sareeId)),
       dto.actorId
-        ? this.prisma.user.findUnique({ where: { id: dto.actorId }, select: { firstName: true, lastName: true } })
+        ? this.prisma.user.findUnique({
+            where: { id: dto.actorId },
+            select: { firstName: true, lastName: true },
+          })
         : null,
     ]);
     const amount = Number(dto.amount);
     const gstAmount = Number(dto.gstAmount ?? 0);
     const payment = this.paymentFields(dto);
-    const legs: PaymentLeg[] | null =
-      payment.payments
-        ? payment.payments.create.map((l) => ({
-            method: l.method,
-            amount: Number(l.amount),
-            reference: l.reference,
-          }))
-        : null;
+    const legs: PaymentLeg[] | null = payment.payments
+      ? payment.payments.create.map((l) => ({
+          method: l.method,
+          amount: Number(l.amount),
+          reference: l.reference,
+        }))
+      : null;
     // The discount is what came off the retail rate, so it is measured
     // against the price before GST was added on top.
     const taxable = amount - gstAmount;
@@ -688,33 +782,38 @@ export class SalesService {
     // A counter bill is one event however many sarees are on it: every line
     // after the first joins the notification the first one created.
     if (dto.billId && dto.channel === SalesChannel.RETAIL) {
-      await this.notifications.notifyRoleGrouped(UserRole.ADMIN, "RETAIL_BILL_RECORDED", dto.billId, (prev) => {
-        const earlier = Array.isArray(prev?.lines) ? (prev.lines as BillLine[]) : [];
-        const lines = [...earlier.filter((l) => l.saleRef !== saleRef), line];
-        const retailTotal = lines.reduce((sum, l) => sum + l.rate, 0);
-        // Summed in paise: with GST the amounts carry paise, and float
-        // addition would leave the feed showing ₹1,350.0000000001.
-        const paise = (v: unknown) => Math.round(Number(v ?? 0) * 100);
-        const totalPaise = lines.reduce((sum, l) => sum + paise(l.amount), 0);
-        const gstPaise = lines.reduce((sum, l) => sum + paise(l.gstAmount), 0);
-        const total = totalPaise / 100;
-        const gst = gstPaise / 100;
-        const taxable = (totalPaise - gstPaise) / 100;
-        return {
-          ...header,
-          // The whole bill's split, not just this saree's share of it.
-          payments: mergePaymentLegs(lines),
-          // The bill is numbered after its first sale, as the printed bill is.
-          billRef: lines[0].saleRef,
-          sareeCount: lines.length,
-          retailTotal,
-          discount: Math.max(0, retailTotal - taxable),
-          taxable,
-          gst,
-          total,
-          lines,
-        };
-      });
+      await this.notifications.notifyRoleGrouped(
+        UserRole.ADMIN,
+        "RETAIL_BILL_RECORDED",
+        dto.billId,
+        (prev) => {
+          const earlier = Array.isArray(prev?.lines) ? (prev.lines as BillLine[]) : [];
+          const lines = [...earlier.filter((l) => l.saleRef !== saleRef), line];
+          const retailTotal = lines.reduce((sum, l) => sum + l.rate, 0);
+          // Summed in paise: with GST the amounts carry paise, and float
+          // addition would leave the feed showing ₹1,350.0000000001.
+          const paise = (v: unknown) => Math.round(Number(v ?? 0) * 100);
+          const totalPaise = lines.reduce((sum, l) => sum + paise(l.amount), 0);
+          const gstPaise = lines.reduce((sum, l) => sum + paise(l.gstAmount), 0);
+          const total = totalPaise / 100;
+          const gst = gstPaise / 100;
+          const taxable = (totalPaise - gstPaise) / 100;
+          return {
+            ...header,
+            // The whole bill's split, not just this saree's share of it.
+            payments: mergePaymentLegs(lines),
+            // The bill is numbered after its first sale, as the printed bill is.
+            billRef: lines[0].saleRef,
+            sareeCount: lines.length,
+            retailTotal,
+            discount: Math.max(0, retailTotal - taxable),
+            taxable,
+            gst,
+            total,
+            lines,
+          };
+        },
+      );
       return;
     }
 
@@ -727,7 +826,13 @@ export class SalesService {
 
   async findAllSales(
     query: ListSaleQueryDto,
-  ): Promise<PaginatedResult<Prisma.SaleRecordGetPayload<{ include: typeof saleInclude }> & { externalSareeType: string | null }>> {
+  ): Promise<
+    PaginatedResult<
+      Prisma.SaleRecordGetPayload<{ include: typeof saleInclude }> & {
+        externalSareeType: string | null;
+      }
+    >
+  > {
     const where: Prisma.SaleRecordWhereInput = {
       channel: query.channel,
       ...(query.customerId ? { customerId: query.customerId } : {}),
@@ -744,7 +849,12 @@ export class SalesService {
       this.prisma.saleRecord.count({ where }),
     ]);
 
-    return { items: await this.withExternalSareeType(items), total, page: query.page, pageSize: query.pageSize };
+    return {
+      items: await this.withExternalSareeType(items),
+      total,
+      page: query.page,
+      pageSize: query.pageSize,
+    };
   }
 
   /**
@@ -753,9 +863,9 @@ export class SalesService {
    * convention `{lineCode}-{pieceNo}`, see ScanService.lookupExternalPiece).
    * Attaches that text as `externalSareeType` so lists can still show a type.
    */
-  private async withExternalSareeType<T extends { sareeId: string; saree: { sareeTypeCode: string | null } | null }>(
-    items: T[],
-  ): Promise<(T & { externalSareeType: string | null })[]> {
+  private async withExternalSareeType<
+    T extends { sareeId: string; saree: { sareeTypeCode: string | null } | null },
+  >(items: T[]): Promise<(T & { externalSareeType: string | null })[]> {
     const lineCodeOf = (sareeId: string) => sareeId.match(/^(.+)-(\d{2,})$/)?.[1] ?? null;
     const lineCodes = [
       ...new Set(
@@ -787,6 +897,130 @@ export class SalesService {
       throw new NotFoundException(`Sale ${saleRef} not found`);
     }
     return record;
+  }
+
+  /**
+   * One counter bill as it was billed, rebuilt from the sales themselves —
+   * the only authority on what the shop charged.
+   *
+   * Every copy of a bill is rendered from this: the PDF sent on WhatsApp, the
+   * reprint on All Sales, and the admin feed. The customer's copy used to be
+   * drawn from the till's own basket instead, which is how bill
+   * RETAIL-H-144-001 printed a saree twice and charged ₹74,046 for sales
+   * totalling ₹66,338 — the basket held a piece the database never did.
+   * Reading one bill from one place means a copy can no longer disagree with
+   * what was recorded.
+   *
+   * `id` is the bill's id, or any saleRef on it — the till knows its refs
+   * before it knows anything else, and a single-piece sale predating billId
+   * has no bill id at all.
+   */
+  async findBill(id: string): Promise<RetailBill> {
+    const sales = await this.billSales(id);
+    if (sales.length === 0) {
+      throw new NotFoundException(`Bill ${id} not found`);
+    }
+    const first = sales[0];
+    const paise = (n: number) => Math.round(n * 100);
+    // Type and source for every piece in one pass — the admin copy of the
+    // bill names where each saree came from, and the customer's never does.
+    const details = await loadSareeDetails(
+      this.prisma,
+      sales.map((s) => s.sareeId),
+    );
+    const lines: BillLine[] = sales.map((s) => {
+      const detail = details.get(s.sareeId);
+      const amount = Number(s.amount);
+      const gstAmount = Number(s.gstAmount ?? 0);
+      const taxable = amount - gstAmount;
+      // What the bill printed. Older rows carry no rate of their own, so they
+      // fall back to the saree's list price and then to the amount itself —
+      // which simply shows no discount, as those reprints always have.
+      const rate =
+        s.originalPrice !== null ? Number(s.originalPrice) : (detail?.retailPrice ?? taxable);
+      return {
+        saleRef: s.saleRef,
+        sareeId: s.sareeId,
+        sareeType: detail?.sareeType ?? null,
+        source: detail?.source ?? null,
+        rate,
+        discount: Math.max(0, rate - taxable),
+        discountNote: s.discountNote,
+        amount,
+        gstAmount,
+        payments: s.payments.length
+          ? s.payments.map((p) => ({
+              method: p.method,
+              amount: Number(p.amount),
+              reference: p.reference,
+            }))
+          : null,
+      };
+    });
+    // Summed in paise: a GST bill's shares carry paise, and adding them as
+    // floats leaves a bill reading ₹66,338.00000000001.
+    const total = lines.reduce((sum, l) => sum + paise(l.amount), 0) / 100;
+    const gstAmount = lines.reduce((sum, l) => sum + paise(l.gstAmount), 0) / 100;
+    const discount = lines.reduce((sum, l) => sum + paise(l.discount), 0) / 100;
+    return {
+      billId: first.billId,
+      // A bill is numbered after its first sale, as the printed bill is.
+      billRef: first.saleRef,
+      date: first.date,
+      channel: first.channel,
+      customer: {
+        id: first.customer.id,
+        name: first.customer.name,
+        phone: first.customer.phone,
+        address: first.customer.address,
+      },
+      soldBy: first.soldBy ? `${first.soldBy.firstName} ${first.soldBy.lastName}`.trim() : null,
+      lines,
+      sareeCount: lines.length,
+      // Before any discount — the "Retail Total" the bill heads its summary
+      // with — then what came off it, then what was actually paid.
+      retailTotal: Math.round((total + discount) * 100) / 100,
+      discount,
+      total,
+      gst:
+        first.gstRate !== null
+          ? {
+              rate: Number(first.gstRate),
+              amount: gstAmount,
+              customerGstin: first.customerGstin,
+              sellerGstin: first.sellerGstin,
+            }
+          : null,
+      paymentMethod: first.paymentMethod,
+      paymentRef: first.paymentRef,
+      payments: mergePaymentLegs(lines),
+    };
+  }
+
+  /** The sales on a bill, found by bill id or by any saleRef on it. */
+  private async billSales(id: string) {
+    const onBill = await this.prisma.saleRecord.findMany({
+      where: { billId: id },
+      include: saleInclude,
+      orderBy: { date: "asc" },
+    });
+    if (onBill.length > 0) return onBill;
+
+    const sale = await this.prisma.saleRecord.findUnique({
+      where: { saleRef: id },
+      select: { billId: true },
+    });
+    if (!sale) return [];
+    if (!sale.billId) {
+      // A single-piece sale from before counter bills carried an id is a bill
+      // of one.
+      return this.prisma.saleRecord.findMany({ where: { saleRef: id }, include: saleInclude });
+    }
+    return this.prisma.saleRecord.findMany({
+      where: { billId: sale.billId },
+      include: saleInclude,
+      orderBy: { date: "asc" },
+    });
   }
 
   /**
@@ -846,7 +1080,9 @@ export class SalesService {
           },
         });
         if (!sareeType) {
-          throw new BadRequestException(`Saree type "${item.sareeType}" is not a configured saree type.`);
+          throw new BadRequestException(
+            `Saree type "${item.sareeType}" is not a configured saree type.`,
+          );
         }
         sareeTypeCode = sareeType.code;
       } else if (!tagId) {
@@ -858,16 +1094,20 @@ export class SalesService {
       // "<Vendor>-NNN" — this untracked path has no registered Customer to read
       // a type from, so it always reads as a business name, matching the
       // wholesale flow this registration form is built for.
-      const returnRef = await this.idGenerator.nextNamed("RET", businessSegment(sourceName, "Return"));
+      const returnRef = await this.idGenerator.nextNamed(
+        "RET",
+        businessSegment(sourceName, "Return"),
+      );
 
       // No physical tag to read: mint a clean id of our own — "NR" (not in
       // records) plus the saree type and vendor, so it stays legible in
       // inventory even though nothing is stuck on the piece.
-      const sareeId = tagId
-        ?? await this.idGenerator.nextNamed(
+      const sareeId =
+        tagId ??
+        (await this.idGenerator.nextNamed(
           "SAREE_NR",
           `NR-${sareeTypeCode}-${businessSegment(sourceName, "Return")}`,
-        );
+        ));
 
       const note = item.reasonNote?.trim();
       prepared.push({
@@ -1003,8 +1243,7 @@ export class SalesService {
     }
 
     // What the buyer is credited per piece, unless the operator overrode it.
-    const pricePerSaree =
-      dispatch.pricePerSaree != null ? Number(dispatch.pricePerSaree) : 0;
+    const pricePerSaree = dispatch.pricePerSaree != null ? Number(dispatch.pricePerSaree) : 0;
 
     const prepared: {
       sareeId: string;
@@ -1084,7 +1323,10 @@ export class SalesService {
 
     await this.prisma.$transaction([
       this.prisma.returnRecord.update({ where: { returnRef }, data: { restocked: true } }),
-      this.prisma.saree.update({ where: { id: record.sareeId }, data: { status: SareeStatus.UNSOLD } }),
+      this.prisma.saree.update({
+        where: { id: record.sareeId },
+        data: { status: SareeStatus.UNSOLD },
+      }),
       // FINISHING_COMPLETE is what InventoryService treats as available stock;
       // rawType RETURN records how the piece entered.
       this.prisma.inventoryRecord.upsert({
@@ -1111,7 +1353,6 @@ export class SalesService {
     return this.findOneReturn(returnRef);
   }
 
-
   async createReturn(dto: CreateReturnDto) {
     const saree = await this.prisma.saree.findUnique({ where: { id: dto.sareeId } });
     if (!saree) {
@@ -1131,7 +1372,9 @@ export class SalesService {
       include: { customer: true },
     });
     if (!sale) {
-      throw new NotFoundException(`No sale record found for saree ${dto.sareeId} — cannot determine the returning customer`);
+      throw new NotFoundException(
+        `No sale record found for saree ${dto.sareeId} — cannot determine the returning customer`,
+      );
     }
     const segment =
       sale.customer.type === "WHOLESALE"

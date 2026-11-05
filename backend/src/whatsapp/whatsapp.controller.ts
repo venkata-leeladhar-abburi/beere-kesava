@@ -77,9 +77,15 @@ export class WhatsAppController {
     ),
   )
   sendSaleBill(
-    @UploadedFiles() files: { file?: Express.Multer.File[]; adminFile?: Express.Multer.File[] } | undefined,
+    @UploadedFiles()
+    files: { file?: Express.Multer.File[]; adminFile?: Express.Multer.File[] } | undefined,
     @Body("saleRefs") saleRefs: string | undefined,
     @CurrentUser() user: AuthenticatedUser,
+    // The total printed on the PDF being uploaded. The server cannot read
+    // inside the file, so the till declares what it drew and the total is
+    // checked against the sales before anything is sent — a bill that says
+    // something the records don't must never reach a customer.
+    @Body("billTotal") billTotal?: string,
   ) {
     const file = files?.file?.[0];
     const adminFile = files?.adminFile?.[0];
@@ -96,6 +102,18 @@ export class WhatsAppController {
       throw new BadRequestException("saleRefs must be a JSON array of sale references");
     }
 
-    return this.whatsappSales.sendSaleBill(parsed as string[], file, user.id, adminFile);
+    const declaredTotal =
+      billTotal === undefined || billTotal === "" ? undefined : Number(billTotal);
+    if (declaredTotal !== undefined && !Number.isFinite(declaredTotal)) {
+      throw new BadRequestException("billTotal must be a number");
+    }
+
+    return this.whatsappSales.sendSaleBill(
+      parsed as string[],
+      file,
+      user.id,
+      adminFile,
+      declaredTotal,
+    );
   }
 }
