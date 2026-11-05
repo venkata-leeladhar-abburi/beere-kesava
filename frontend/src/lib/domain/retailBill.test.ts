@@ -99,7 +99,9 @@ describe("toRetailBillDocumentData", () => {
   it("shows a line's price before GST, which is charged on the bill", () => {
     const data = toRetailBillDocumentData(
       bill({
-        lines: [line({ rate: 9000, discount: 0, discountNote: null, amount: 9450, gstAmount: 450 })],
+        lines: [
+          line({ rate: 9000, discount: 0, discountNote: null, amount: 9450, gstAmount: 450 }),
+        ],
         retailTotal: 9000,
         discount: 0,
         total: 9450,
