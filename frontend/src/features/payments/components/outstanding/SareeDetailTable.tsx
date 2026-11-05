@@ -245,6 +245,36 @@ export function SareeDetailTable({
         (s.sareeTypeCode !== "EX-000" ? `${s.sareeTypeCode} · ` : "") + s.sareeTypeName,
     },
     {
+      id: "cost",
+      header: "Cost",
+      priority: 2,
+      accessor: (s) => s.costPrice,
+      align: "end",
+      cell: (_v, s) => (
+        <span style={{ fontFamily: F.ui, fontSize: 12 }}>
+          {canSeeCost ? inr(s.costPrice) : "••••"}
+        </span>
+      ),
+    },
+    {
+      id: "amount",
+      header: mode === "sold" ? "Sold For" : "Sell Price",
+      accessor: (s) => (mode === "sold" ? s.sale?.amount || 0 : s.finalAmount),
+      align: "end",
+      cell: (_v, s) => (
+        <span
+          style={{
+            fontFamily: F.ui,
+            fontSize: 12,
+            fontWeight: 700,
+            color: mode === "sold" ? T.green : T.royalBurgundy,
+          }}
+        >
+          {mode === "sold" ? inr(s.sale?.amount || 0) : inr(s.finalAmount)}
+        </span>
+      ),
+    },
+    {
       id: "weight",
       header: "Weight",
       priority: 3,
@@ -318,36 +348,6 @@ export function SareeDetailTable({
           },
         ]
       : []),
-    {
-      id: "cost",
-      header: "Cost",
-      priority: 3,
-      accessor: (s) => s.costPrice,
-      align: "end",
-      cell: (_v, s) => (
-        <span style={{ fontFamily: F.ui, fontSize: 12 }}>
-          {canSeeCost ? inr(s.costPrice) : "••••"}
-        </span>
-      ),
-    },
-    {
-      id: "amount",
-      header: mode === "sold" ? "Sold For" : "Sell Price",
-      accessor: (s) => (mode === "sold" ? s.sale?.amount || 0 : s.finalAmount),
-      align: "end",
-      cell: (_v, s) => (
-        <span
-          style={{
-            fontFamily: F.ui,
-            fontSize: 12,
-            fontWeight: 700,
-            color: mode === "sold" ? T.green : T.royalBurgundy,
-          }}
-        >
-          {mode === "sold" ? inr(s.sale?.amount || 0) : inr(s.finalAmount)}
-        </span>
-      ),
-    },
     ...(showReturn
       ? [
           {

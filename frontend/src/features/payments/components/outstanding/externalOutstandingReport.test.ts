@@ -17,7 +17,8 @@ import {
   reportFileStem,
 } from "./externalOutstandingReport";
 import { buildExternalOutstandingWorkbook } from "./externalOutstandingWorkbook";
-import { buildWorkbookBlob } from "@/shared/ui/data/styledWorkbook";
+import { buildWorkbookBlob, buildWorkbookParts } from "@/shared/ui/data/styledWorkbook";
+import { sareeColumns } from "./externalOutstandingColumns";
 
 function saree(sareeId: string, o: Partial<UnifiedSaree> = {}): UnifiedSaree {
   return {
@@ -210,6 +211,25 @@ describe("buildExternalOutstandingWorkbook", () => {
     expect(totals.length).toBe(header.length);
     const lastCol = XLSX.utils.decode_range(wb.Sheets.Purchases!["!ref"]!).e.c + 1;
     expect(lastCol).toBe(header.length);
+  });
+
+  it("formats rupees in the Indian numbering system, not thousands", async () => {
+    const parts = buildWorkbookParts(buildExternalOutstandingWorkbook(report));
+    const styles = parts.find((p) => p.path === "xl/styles.xml")!.data;
+    // Excel groups in thousands unless the format says otherwise, so the money
+    // format is a three-section conditional one: crores, lakhs, the rest.
+    // ₹38,97,716 — never ₹3,897,716.
+    expect(styles).toContain("[&gt;=10000000]");
+    expect(styles).toContain("[&gt;=100000]");
+    expect(styles).toMatch(/formatCode="\[&gt;=10000000\][^"]*##\\,##\\,##0/);
+  });
+
+  it("puts cost and sale price immediately after the saree type", () => {
+    const heads = sareeColumns(report, "outstanding").map((c) => c.head);
+    const at = heads.indexOf("Saree Type");
+    expect(heads[at + 1]).toBe("Cost");
+    expect(heads[at + 2]).toBe("Sale Price");
+    expect(sareeColumns(report, "sold").map((c) => c.head)).toContain("Sold For");
   });
 
   it("drops every cost column for a role that may not see cost", () => {

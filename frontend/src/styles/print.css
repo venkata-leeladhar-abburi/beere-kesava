@@ -219,6 +219,45 @@
   white-space: nowrap;
 }
 
+/* A wide report table — the external-purchases stock check runs to thirteen
+   columns across landscape A4. At the normal table size the saree type, the
+   design code and the dates all wrap onto two lines, which doubles the paper
+   and makes a code list hard to run a finger down. This modifier drops the
+   type a step and tightens the cell padding; nothing else uses it, and the
+   ordinary .bk-doc__table is untouched. */
+.bk-doc__table--compact {
+  font-size: 7pt;
+}
+.bk-doc__table--compact thead th {
+  font-size: 5.9pt;
+  /* The base table's 0.09em tracking costs most of a character per word at
+     this size, which is the difference between PURCHASED on one line and
+     PURCHASE/D on two. */
+  letter-spacing: 0.02em;
+  padding: 1.6mm 1.2mm;
+  /* The base table keeps headers on one line; at thirteen fixed columns a
+     label like "DAYS IN STOCK" cannot fit on one, and nowrap makes it run
+     over its neighbour instead of wrapping. */
+  white-space: normal;
+  overflow-wrap: anywhere;
+  vertical-align: bottom;
+}
+/* A figure column's header wraps too — the body cells keep their nowrap, so
+   no number is ever broken across two lines. */
+.bk-doc__table--compact thead th[data-num] {
+  white-space: normal;
+}
+.bk-doc__table--compact td {
+  padding: 1.3mm 1.4mm;
+  font-size: 7pt;
+  /* Fixed layout cannot grow a column, so an over-long identifier must be
+     allowed to break rather than spill over its neighbour. */
+  overflow-wrap: anywhere;
+}
+.bk-doc__table--compact [data-code] {
+  font-size: 6.8pt;
+}
+
 /* Repeat the column header on every printed page (Part J). */
 .bk-doc__table thead {
   display: table-header-group;

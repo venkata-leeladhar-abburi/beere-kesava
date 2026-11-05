@@ -18,9 +18,16 @@
  * The content is the exact `ExternalOutstandingReport` the .xlsx is built
  * from, so paper and spreadsheet always say the same thing.
  */
+import * as React from "react";
 import { DocumentPage, Letterhead } from "@/shared/ui/document";
+import type { PurchaseOutstanding } from "@/features/customers";
 import {
-  BILL_STATE_LABEL,
+  isNumeric,
+  purchaseColumns,
+  sareeColumns,
+  type ReportColumn,
+} from "./externalOutstandingColumns";
+import {
   billState,
   filterSummary,
   formatStamp,
@@ -28,7 +35,6 @@ import {
   type ExternalOutstandingReport,
   type ReportSareeLine,
 } from "./externalOutstandingReport";
-import { boughtCount } from "@/features/customers";
 
 // Rupee figures, printed plain — no lakh/crore shorthand, because this sheet
 // is reconciled against supplier bills figure for figure.
@@ -115,124 +121,131 @@ function TickBox() {
   );
 }
 
-function OutstandingTable({ lines, showCost }: { lines: ReportSareeLine[]; showCost: boolean }) {
-  if (lines.length === 0) {
+/** A column the printed sheet shows — `mm: 0` keeps it off paper. */
+const onPaper = <T,>(cols: ReportColumn<T>[]) => cols.filter((c) => c.mm > 0);
+
+// No font-size of their own: the table's own rule sets it, so a compact
+// table shrinks its identifiers along with everything else.
+const MONO: React.CSSProperties = { fontFamily: "var(--font-mono)" };
+const CODE: React.CSSProperties = {
+  fontFamily: "var(--font-mono)",
+  fontWeight: 700,
+  color: "var(--doc-burgundy)",
+};
+
+/**
+ * The printed form of a column list.
+ *
+ * The columns come from externalOutstandingColumns, the same list the .xlsx
+ * and the CSV render, so a column added for one output appears in all three.
+ * This component only decides how a cell LOOKS on paper.
+ */
+function ReportTable<T>({
+  cols,
+  rows,
+  rowKey,
+  ink,
+  foot,
+  empty,
+}: {
+  cols: ReportColumn<T>[];
+  rows: T[];
+  rowKey: (row: T) => string;
+  /** Per-column emphasis, by column key. */
+  ink?: (key: string, row: T) => React.CSSProperties | undefined;
+  foot?: React.ReactNode;
+  empty: string;
+}) {
+  if (rows.length === 0) {
     return (
       <p style={{ fontSize: "var(--doc-body)", color: "var(--doc-muted)", margin: "2mm 0" }}>
-        Nothing outstanding for the current filters.
+        {empty}
       </p>
     );
   }
+  const shown = onPaper(cols);
+  // Fixed layout, with each column's mm expressed as a share of the whole:
+  // auto layout ignores a width hint it finds inconvenient and hands the slack
+  // to whichever column has the longest word, which is how the saree type and
+  // the dates ended up wrapping onto two lines on a thirteen-column sheet.
+  const totalMm = shown.reduce((n, c) => n + c.mm, 0);
+  const share = (c: ReportColumn<T>) => `${((c.mm / totalMm) * 100).toFixed(3)}%`;
   return (
-    <table className="bk-doc__table">
+    <table className="bk-doc__table bk-doc__table--compact" style={{ tableLayout: "fixed" }}>
       <thead>
         <tr>
-          <th style={{ width: "8mm", textAlign: "center" }}>✓</th>
-          <th style={{ width: "40mm" }}>Saree Code</th>
-          <th style={{ width: "32mm" }}>Supplier</th>
-          <th style={{ width: "44mm" }}>Purchase ID</th>
-          <th style={{ width: "16mm" }}>Invoice</th>
-          <th style={{ width: "38mm" }}>Saree Type</th>
-          <th style={{ width: "20mm" }}>QC Date</th>
-          <th data-num style={{ width: "12mm" }}>
-            Days
-          </th>
-          <th style={{ width: "20mm" }}>Ageing</th>
-          {showCost && (
-            <th data-num style={{ width: "18mm" }}>
-              Cost
+          {shown.map((c) => (
+            <th
+              key={c.key}
+              {...(isNumeric(c) ? { "data-num": true } : {})}
+              style={{ width: share(c) }}
+            >
+              {c.kind === "tick" ? "✓" : c.head}
             </th>
-          )}
-          <th data-num style={{ width: "19mm" }}>
-            Sale Price
-          </th>
+          ))}
         </tr>
       </thead>
       <tbody>
-        {lines.map((l) => (
-          <tr key={l.sareeCode}>
-            <td style={{ textAlign: "center" }}>
-              <TickBox />
-            </td>
-            <td
-              style={{
-                fontFamily: "var(--font-mono)",
-                fontWeight: 700,
-                color: "var(--doc-burgundy)",
-              }}
-            >
-              {l.sareeCode}
-            </td>
-            <td>{l.supplier}</td>
-            <td style={{ fontFamily: "var(--font-mono)", fontSize: "var(--doc-code)" }}>
-              {l.purchaseId}
-            </td>
-            <td>{l.invoiceNumber}</td>
-            <td>{l.sareeType}</td>
-            <td>{l.qcDate}</td>
-            <td data-num>{l.ageDays}</td>
-            <td style={{ color: AGE_INK[l.ageBand] ?? "var(--doc-ink-soft)", fontWeight: 600 }}>
-              {l.ageBand}
-            </td>
-            {showCost && <td data-num>{money(l.costPrice)}</td>}
-            <td data-num>{money(l.sellPrice)}</td>
+        {rows.map((row) => (
+          <tr key={rowKey(row)}>
+            {shown.map((c) => (
+              <td
+                key={c.key}
+                {...(isNumeric(c) ? { "data-num": true } : {})}
+                {...(c.kind === "code" ? { "data-code": true } : {})}
+                style={{
+                  ...(c.kind === "code" ? MONO : null),
+                  ...(c.kind === "tick" ? { textAlign: "center" as const } : null),
+                  ...ink?.(c.key, row),
+                }}
+              >
+                {c.kind === "tick" ? (
+                  <TickBox />
+                ) : c.kind === "money" ? (
+                  money(Number(c.value(row)))
+                ) : (
+                  String(c.value(row))
+                )}
+              </td>
+            ))}
           </tr>
         ))}
       </tbody>
+      {foot}
     </table>
   );
 }
 
-function SoldTable({ lines }: { lines: ReportSareeLine[] }) {
-  if (lines.length === 0) {
-    return (
-      <p style={{ fontSize: "var(--doc-body)", color: "var(--doc-muted)", margin: "2mm 0" }}>
-        Nothing sold for the current filters.
-      </p>
-    );
+/** Emphasis on a bill row, matching the workbook's own tones. */
+function purchaseInk(key: string, p: PurchaseOutstanding): React.CSSProperties | undefined {
+  const state = billState(p);
+  const stateInk = state === "paid" ? "#1E6640" : state === "partial" ? "#9A5B00" : "#B02A1C";
+  switch (key) {
+    case "id":
+      return { ...MONO, color: "var(--doc-burgundy)", fontWeight: 700 };
+    case "supplier":
+      return { fontWeight: 600 };
+    case "state":
+      return { color: stateInk, fontWeight: 700 };
+    case "due":
+      return { color: p.dueAmount > 0 ? stateInk : "#1E6640", fontWeight: 700 };
+    case "sold":
+      return { color: "#1E6640" };
+    case "unsold":
+      return listedUnsold(p) ? { color: "#B02A1C", fontWeight: 700 } : undefined;
+    case "custReturns":
+      return p.returnedCount > 0 ? { color: "#9A5B00" } : undefined;
+    default:
+      return undefined;
   }
-  return (
-    <table className="bk-doc__table">
-      <thead>
-        <tr>
-          <th style={{ width: "40mm" }}>Saree Code</th>
-          <th style={{ width: "34mm" }}>Supplier</th>
-          <th style={{ width: "48mm" }}>Purchase ID</th>
-          <th style={{ width: "42mm" }}>Saree Type</th>
-          <th style={{ width: "22mm" }}>Sold On</th>
-          <th style={{ width: "24mm" }}>Sale Ref</th>
-          <th style={{ width: "34mm" }}>Customer</th>
-          <th data-num style={{ width: "23mm" }}>
-            Sold For
-          </th>
-        </tr>
-      </thead>
-      <tbody>
-        {lines.map((l) => (
-          <tr key={l.sareeCode}>
-            <td
-              style={{
-                fontFamily: "var(--font-mono)",
-                fontWeight: 700,
-                color: "var(--doc-burgundy)",
-              }}
-            >
-              {l.sareeCode}
-            </td>
-            <td>{l.supplier}</td>
-            <td style={{ fontFamily: "var(--font-mono)", fontSize: "var(--doc-code)" }}>
-              {l.purchaseId}
-            </td>
-            <td>{l.sareeType}</td>
-            <td>{l.saleDate || "—"}</td>
-            <td>{l.saleRef || "—"}</td>
-            <td>{l.customer || "—"}</td>
-            <td data-num>{money(l.saleAmount)}</td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
-  );
+}
+
+function sareeInk(key: string, l: ReportSareeLine): React.CSSProperties | undefined {
+  if (key === "code") return CODE;
+  if (key === "ageBand")
+    return { color: AGE_INK[l.ageBand] ?? "var(--doc-ink-soft)", fontWeight: 600 };
+  if (key === "channel") return { color: "#1E6640" };
+  return undefined;
 }
 
 export interface ExternalOutstandingDocumentProps {
@@ -245,7 +258,13 @@ export function ExternalOutstandingDocument({
   report,
   includeSold = true,
 }: ExternalOutstandingDocumentProps) {
-  const { totals, showCost } = report;
+  const { totals } = report;
+  const purchases = purchaseColumns(report);
+  const printedPurchases = onPaper(purchases);
+  // The totals label runs across every printed column before the first figure
+  // that has a total, so the row opens with a sentence, not a line of blanks.
+  const firstTotal = printedPurchases.findIndex((c) => c.total);
+  const purchaseLabelSpan = firstTotal === -1 ? printedPurchases.length : firstTotal;
 
   return (
     <DocumentPage
@@ -305,102 +324,53 @@ export function ExternalOutstandingDocument({
       )}
 
       <SectionHeading note={`${report.purchases.length} bills`}>Purchases</SectionHeading>
-      <table className="bk-doc__table">
-        <thead>
-          <tr>
-            <th style={{ width: "50mm" }}>Purchase ID</th>
-            <th style={{ width: "32mm" }}>Supplier</th>
-            <th style={{ width: "20mm" }}>Invoice</th>
-            <th style={{ width: "20mm" }}>Date</th>
-            <th style={{ width: "18mm" }}>Payment</th>
-            <th data-num style={{ width: "25mm" }}>
-              Bill Amount
-            </th>
-            <th data-num style={{ width: "23mm" }}>
-              Paid
-            </th>
-            <th data-num style={{ width: "23mm" }}>
-              Bill Due
-            </th>
-            <th data-num style={{ width: "16mm" }}>
-              Bought
-            </th>
-            <th data-num style={{ width: "13mm" }}>
-              Sold
-            </th>
-            <th data-num style={{ width: "17mm" }}>
-              Unsold
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {report.purchases.map((p) => {
-            const state = billState(p);
-            const ink = state === "paid" ? "#1E6640" : state === "partial" ? "#9A5B00" : "#B02A1C";
-            return (
-              <tr key={p.id}>
-                <td style={{ fontFamily: "var(--font-mono)", fontSize: "var(--doc-code)" }}>
-                  {p.id}
-                </td>
-                <td style={{ fontWeight: 600 }}>{p.supplier}</td>
-                <td>{p.invoiceNumber}</td>
-                <td>{p.date}</td>
-                <td style={{ color: ink, fontWeight: 700 }}>{BILL_STATE_LABEL[state]}</td>
-                <td data-num>{money(p.billAmount)}</td>
-                <td data-num>{money(p.paidAmount)}</td>
-                <td data-num style={{ color: ink, fontWeight: 700 }}>
-                  {money(p.dueAmount)}
-                </td>
-                <td data-num>{boughtCount(p)}</td>
-                <td data-num style={{ color: "#1E6640" }}>
-                  {p.soldCount}
-                </td>
+      <ReportTable<PurchaseOutstanding>
+        cols={purchases}
+        rows={report.purchases}
+        rowKey={(p) => p.id}
+        ink={purchaseInk}
+        empty="No purchases for the current filters."
+        foot={
+          <tfoot>
+            <tr>
+              <td colSpan={purchaseLabelSpan} style={{ fontWeight: 700 }}>
+                Total — {totals.purchases} purchases
+              </td>
+              {printedPurchases.slice(purchaseLabelSpan).map((c) => (
                 <td
-                  data-num
-                  style={{ color: listedUnsold(p) ? "#B02A1C" : undefined, fontWeight: 700 }}
+                  key={c.key}
+                  {...(isNumeric(c) ? { "data-num": true } : {})}
+                  style={{ fontWeight: 700 }}
                 >
-                  {listedUnsold(p)}
+                  {c.total ? (c.kind === "money" ? money(c.total(totals)) : c.total(totals)) : ""}
                 </td>
-              </tr>
-            );
-          })}
-        </tbody>
-        <tfoot>
-          <tr>
-            <td colSpan={5} style={{ fontWeight: 700 }}>
-              Total — {totals.purchases} purchases
-            </td>
-            <td data-num style={{ fontWeight: 700 }}>
-              {money(totals.billAmount)}
-            </td>
-            <td data-num style={{ fontWeight: 700 }}>
-              {money(totals.paid)}
-            </td>
-            <td data-num style={{ fontWeight: 700 }}>
-              {money(totals.due)}
-            </td>
-            <td data-num style={{ fontWeight: 700 }}>
-              {totals.bought}
-            </td>
-            <td data-num style={{ fontWeight: 700 }}>
-              {totals.sold}
-            </td>
-            <td data-num style={{ fontWeight: 700 }}>
-              {totals.unsold}
-            </td>
-          </tr>
-        </tfoot>
-      </table>
+              ))}
+            </tr>
+          </tfoot>
+        }
+      />
 
       <SectionHeading note={`${report.unsold.length} sarees · tick each one found`}>
         Outstanding Sarees
       </SectionHeading>
-      <OutstandingTable lines={report.unsold} showCost={showCost} />
+      <ReportTable<ReportSareeLine>
+        cols={sareeColumns(report, "outstanding")}
+        rows={report.unsold}
+        rowKey={(l) => l.sareeCode}
+        ink={sareeInk}
+        empty="Nothing outstanding for the current filters."
+      />
 
       {includeSold && (
         <>
           <SectionHeading note={`${report.sold.length} sarees`}>Sold Sarees</SectionHeading>
-          <SoldTable lines={report.sold} />
+          <ReportTable<ReportSareeLine>
+            cols={sareeColumns(report, "sold")}
+            rows={report.sold}
+            rowKey={(l) => l.sareeCode}
+            ink={sareeInk}
+            empty="Nothing sold for the current filters."
+          />
         </>
       )}
 

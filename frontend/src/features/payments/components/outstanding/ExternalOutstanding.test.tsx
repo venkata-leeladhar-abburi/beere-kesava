@@ -161,13 +161,49 @@ describe("ExternalOutstanding — download & print toolbar", () => {
     expect(rows.slice(4).map((r) => r[1])).toEqual(["A3", "A4", "C1"]);
   });
 
-  it("puts the outstanding saree codes in the CSV too", async () => {
+  it("gives the CSV the same four sections, and the same columns, as the workbook", async () => {
     render(<ExternalOutstanding sarees={SAREES} search="" ageFilter="all" />);
-    const csvButtons = screen.getAllByRole("button", { name: /^csv$/i });
-    await userEvent.click(csvButtons[0]!);
+    await userEvent.click(screen.getAllByRole("button", { name: /^csv$/i })[0]!);
     const lines = (await blob!.text()).split("\n");
-    expect(lines[0]).toContain('"Outstanding Saree Codes"');
-    expect(lines.join("\n")).toContain('"A3 | A4"');
+    const at = (heading: string) => lines.findIndex((l) => l.startsWith(`"${heading}"`));
+
+    for (const heading of ["FILTERS APPLIED", "STOCK", "MONEY", "BY SUPPLIER", "PURCHASES"]) {
+      expect(at(heading), heading).toBeGreaterThan(-1);
+    }
+
+    // One row per saree code, not every code crushed into one cell.
+    const start = at("OUTSTANDING SAREES");
+    const header = lines[start + 1]!.split(",").map((c) => c.replace(/"/g, ""));
+    expect(header.slice(0, 2)).toEqual(["Found ✓", "Saree Code"]);
+    // Cost and price sit beside the saree type, as they do on screen.
+    expect(header[header.indexOf("Saree Type") + 1]).toBe("Cost");
+    expect(header[header.indexOf("Saree Type") + 2]).toBe("Sale Price");
+    expect(lines.slice(start + 2, start + 5).map((l) => l.split(",")[1])).toEqual([
+      '"A3"',
+      '"A4"',
+      '"C1"',
+    ]);
+    expect(at("SOLD SAREES")).toBeGreaterThan(start);
+  });
+
+  it("writes the CSV and the workbook from one column list", async () => {
+    render(<ExternalOutstanding sarees={SAREES} search="" ageFilter="all" />);
+    await userEvent.click(screen.getAllByRole("button", { name: /^csv$/i })[0]!);
+    const csv = (await blob!.text()).split("\n");
+    const start = csv.findIndex((l) => l.startsWith('"OUTSTANDING SAREES"'));
+    const csvHeader = csv[start + 1]!.split(",").map((c) => c.replace(/"/g, ""));
+
+    blob = null;
+    await userEvent.click(screen.getByRole("button", { name: /download excel/i }));
+    await vi.waitFor(() => expect(blob).not.toBeNull());
+    const wb = XLSX.read(new Uint8Array(await blob!.arrayBuffer()), { type: "array" });
+    const sheetHeader = XLSX.utils.sheet_to_json<string[]>(wb.Sheets["Outstanding Sarees"]!, {
+      header: 1,
+      blankrows: false,
+    })[3]!;
+
+    // The tick column is empty in the sheet's own body but named in both headers.
+    expect(sheetHeader).toEqual(csvHeader);
   });
 
   it("prints through the isolated document root, not the whole app", async () => {

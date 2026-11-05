@@ -41,10 +41,10 @@ import { useDocument } from "@/shared/ui/document";
 import {
   ALL_LABEL,
   buildExternalOutstandingReport,
-  listedUnsold,
   type ReportFilters,
 } from "./externalOutstandingReport";
 import { downloadExternalOutstandingWorkbook } from "./externalOutstandingWorkbook";
+import { buildExternalOutstandingCsv, externalOutstandingCsvName } from "./externalOutstandingCsv";
 import { ExternalOutstandingDocument } from "./ExternalOutstandingDocument";
 
 const ALL = "__all__";
@@ -155,54 +155,10 @@ export function ExternalOutstanding({
   }
 
   function handleExportCsv() {
-    exportCsv("outstanding-external-purchases.csv", [
-      [
-        "Purchase ID",
-        "Supplier",
-        "Location",
-        "Invoice No",
-        "GST No",
-        "Purchase Date",
-        "Bill Amount",
-        "Returns Credit",
-        "Paid",
-        "Paid Recorded",
-        "Bill Due",
-        "Sarees Bought",
-        "Sold",
-        "Unsold",
-        "Customer Returns",
-        "Returned to Supplier",
-        "Unsold Cost",
-        "Unsold Sale Value",
-        "Refund Value",
-        // The codes are why the client opens this file at all, so the CSV
-        // carries them too rather than only the bill-level counts.
-        "Outstanding Saree Codes",
-      ],
-      ...rows.map((p) => [
-        p.id,
-        p.supplier,
-        p.location,
-        p.invoiceNumber,
-        p.gstNumber,
-        p.date,
-        p.billAmount,
-        p.creditedAmount,
-        p.paidAmount,
-        p.paidWithoutRecord ? "No — marked paid, no payment recorded" : "Yes",
-        p.dueAmount,
-        boughtCount(p),
-        p.soldCount,
-        listedUnsold(p),
-        p.returnedCount,
-        p.supplierReturnedCount,
-        p.unsoldCost,
-        p.unsoldValue,
-        p.refundValue,
-        p.unsoldSarees.map((s) => s.sareeId).join(" | "),
-      ]),
-    ]);
+    // The same report the .xlsx and the printout are built from — see
+    // externalOutstandingCsv for why the three used to disagree.
+    const report = buildReport();
+    exportCsv(externalOutstandingCsvName(report), buildExternalOutstandingCsv(report));
   }
 
   function handlePrint() {
