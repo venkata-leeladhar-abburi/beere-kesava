@@ -159,10 +159,12 @@ export class WhatsAppSalesService {
     // The admin copy names each saree's source (weaver / loom / supplier),
     // which the customer's copy doesn't carry. Falls back to the customer's
     // copy for an older client that sends only one file. The two uploads are
-    // independent, so they run side by side rather than one after the other.
-    const [mediaUrl, adminUrl] = await Promise.all([
+    // independent, so they run side by side rather than one after the other —
+    // and so does reading who is on the admin feed, which needs neither.
+    const [mediaUrl, adminUrl, adminNumbers] = await Promise.all([
       this.uploadDocument(file),
       adminFile ? this.uploadDocument(adminFile) : Promise.resolve(null),
+      this.adminNumbers(),
     ]);
     const media = { url: mediaUrl, filename: `${billRef}.pdf` };
     const adminMedia = adminUrl ? { url: adminUrl, filename: `${billRef}-admin.pdf` } : media;
@@ -185,7 +187,6 @@ export class WhatsAppSalesService {
     // to respond" for a bill that had in fact reached the customer — and the
     // retry then sent it twice. Every alert still records its own
     // WhatsAppMessage row, so a failure is as visible as before.
-    const adminNumbers = await this.adminNumbers();
     void this.sendAdminAlerts(adminNumbers, {
       customerName: customer?.name ?? null,
       billRef,

@@ -342,7 +342,8 @@ export const salesApi = {
    * till's own basket, which is how a bill once printed a saree twice and
    * charged for it while the database held it once.
    */
-  findBill: (id: string) => apiClient.get<RetailBill>(`/sales/bills/${id}`),
+  findBill: (id: string, opts?: { priority?: boolean }) =>
+    apiClient.get<RetailBill>(`/sales/bills/${id}`, opts),
 
   /** POST /sales/returns — record a returned saree */
   createReturn: async (payload: CreateReturnPayload) =>

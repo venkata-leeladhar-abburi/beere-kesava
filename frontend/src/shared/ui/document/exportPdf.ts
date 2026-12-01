@@ -171,6 +171,14 @@ export interface ExportPdfOptions {
   fileName?: string;
   /** PDF metadata title — what a viewer shows in its title bar. */
   title?: string;
+  /**
+   * Capture scale, CAPTURE_SCALE by default. A copy sent over WhatsApp is read
+   * on a phone, where 2 is still sharp, and drawing it at 3 costs 2.25× the
+   * pixels to rasterise and roughly triples the file the shop has to upload.
+   */
+  scale?: number;
+  /** JPEG quality, 0–1; JPEG_QUALITY by default. */
+  jpegQuality?: number;
 }
 
 /**
@@ -189,6 +197,7 @@ async function buildDocumentPdf(node: React.ReactNode, options: ExportPdfOptions
     import("jspdf"),
   ]);
 
+  const quality = options.jpegQuality ?? JPEG_QUALITY;
   const container = getPdfContainer();
   if (!pdfRoot) pdfRoot = createRoot(container);
   pdfRoot.render(node as React.ReactElement);
@@ -224,7 +233,7 @@ async function buildDocumentPdf(node: React.ReactNode, options: ExportPdfOptions
 
     for (const sheet of sheets) {
       const canvas = await html2canvas(sheet, {
-        scale: CAPTURE_SCALE,
+        scale: options.scale ?? CAPTURE_SCALE,
         backgroundColor: "#FFFFFF",
         useCORS: true,
         logging: false,
@@ -274,7 +283,7 @@ async function buildDocumentPdf(node: React.ReactNode, options: ExportPdfOptions
         if (!firstPage) pdf.addPage([pageWidthMm, pageHeightMm], orientation);
         firstPage = false;
         pdf.addImage(
-          canvas.toDataURL("image/jpeg", JPEG_QUALITY),
+          canvas.toDataURL("image/jpeg", quality),
           "JPEG",
           offsetX,
           0,
@@ -315,7 +324,7 @@ async function buildDocumentPdf(node: React.ReactNode, options: ExportPdfOptions
         firstPage = false;
 
         pdf.addImage(
-          slice.toDataURL("image/jpeg", JPEG_QUALITY),
+          slice.toDataURL("image/jpeg", quality),
           "JPEG",
           0,
           0,

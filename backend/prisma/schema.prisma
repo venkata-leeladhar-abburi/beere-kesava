@@ -2109,6 +2109,8 @@ model Notification {
   @@index([userId])
   @@index([role])
   @@index([readAt])
+  // notifyRoleGrouped: one role's notifications of one type, newest first.
+  @@index([role, type, createdAt])
 }
 
 // ─────────────────────────────────────────────────────────────────────────

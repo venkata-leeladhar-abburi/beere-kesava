@@ -8,6 +8,12 @@ import { CreateNotificationDto } from "./dto/create-notification.dto";
 import { ListNotificationsQueryDto } from "./dto/list-notifications-query.dto";
 import { NotificationsGateway } from "./notifications.gateway";
 
+/**
+ * How far back notifyRoleGrouped looks for a group's existing row. A bill
+ * confirmed again after a dropped connection is still well inside it.
+ */
+const GROUP_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
 @Injectable()
 export class NotificationsService {
   constructor(
@@ -45,6 +51,13 @@ export class NotificationsService {
    * recorded one saree per request but is one event to the people reading
    * the feed. Callers send the parts of a group one after another, so two
    * calls for the same key never race.
+   *
+   * Only the last GROUP_WINDOW_MS of notifications are searched. A group is
+   * written over a few minutes — one bill at the counter — and matching on
+   * the payload's groupKey can't use an index, so searching all time read
+   * every admin notification ever sent, once per saree, and the counter got
+   * slower month by month. The (role, type, createdAt) index narrows it to
+   * this week's few rows of the one type first.
    */
   async notifyRoleGrouped(
     role: UserRole,
@@ -57,6 +70,7 @@ export class NotificationsService {
         targetType: NotificationTargetType.ROLE,
         role,
         type,
+        createdAt: { gte: new Date(Date.now() - GROUP_WINDOW_MS) },
         payload: { path: ["groupKey"], equals: groupKey },
       },
     });

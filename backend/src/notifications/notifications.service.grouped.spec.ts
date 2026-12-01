@@ -53,4 +53,14 @@ describe("NotificationsService.notifyRoleGrouped", () => {
     });
     expect(gateway.emitToRole).toHaveBeenCalledWith(UserRole.ADMIN, expect.objectContaining({ id: "n1" }));
   });
+
+  it("only looks for the group among the last week's notifications", async () => {
+    const before = Date.now();
+    await service.notifyRoleGrouped(UserRole.ADMIN, "RETAIL_BILL_RECORDED", "bill-1", () => ({}));
+
+    const since: Date = prisma.notification.findFirst.mock.calls[0][0].where.createdAt.gte;
+    const week = 7 * 24 * 60 * 60 * 1000;
+    expect(since.getTime()).toBeGreaterThanOrEqual(before - week);
+    expect(since.getTime()).toBeLessThanOrEqual(Date.now() - week);
+  });
 });

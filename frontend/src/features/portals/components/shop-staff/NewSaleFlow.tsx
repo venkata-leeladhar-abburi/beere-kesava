@@ -472,6 +472,9 @@ export function NewSaleFlow() {
   const recordedSeller = useRef<string | undefined>(undefined);
 
   const resetSale = () => {
+    // The stock reload held back while the last bill was sent (see the
+    // confirm step) — the next sale's picker must not offer what just sold.
+    refreshStock();
     billId.current = null;
     createdCustomer.current = null;
     recordedLines.current = [];
@@ -549,9 +552,11 @@ export function NewSaleFlow() {
         }
         gst={billSnapshot?.gst ?? billGst}
         saleRefs={saleRefs}
+        billId={billId.current ?? undefined}
         fmtPrice={fmtPrice}
         onShowBill={() => setShowBill(true)}
         onResetSale={resetSale}
+        onSendSettled={refreshStock}
       />
     );
   }
@@ -1201,10 +1206,11 @@ export function NewSaleFlow() {
                   }
                   throw err;
                 }
-                // Sold sarees drop out of stock — refresh it so the
-                // Inventory tab and the next sale's picker agree with the bill
-                // that was just raised.
-                refreshStock();
+                // Sold sarees drop out of stock, but the refresh waits until the
+                // bill has gone out on WhatsApp (onSendSettled below, or the
+                // next sale): the stock lists are the heaviest reads the app
+                // makes, and fired now they held every request slot and the
+                // server's database while the counter waited on the bill.
                 setSellerGstin(recordedSeller.current);
                 setBillSnapshot(
                   snapshotBill(recordedLines.current, {

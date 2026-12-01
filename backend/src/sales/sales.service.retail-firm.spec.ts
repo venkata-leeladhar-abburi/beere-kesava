@@ -16,8 +16,13 @@ describe("SalesService — active retail firm", () => {
     service = new SalesService(prisma, {} as any, {} as any, notificationsStub(), passthroughSareeCodes);
   });
 
-  const link = (channel: SalesChannel) =>
-    (service as any).retailFirmLink(channel) as Promise<Record<string, unknown>>;
+  // The firm is looked up once per sale and handed to the link, so the two
+  // steps are exercised together, as createSale runs them.
+  const link = async (channel: SalesChannel) =>
+    (service as any).retailFirmLink(await (service as any).retailFirm(channel)) as Record<
+      string,
+      unknown
+    >;
 
   it("stamps the active firm onto a retail sale, marked automatic", async () => {
     prisma.firm.findFirst.mockResolvedValue({ id: "FIRM-001" });

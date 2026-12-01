@@ -129,6 +129,9 @@ const saleInclude = {
   },
 } satisfies Prisma.SaleRecordInclude;
 
+/** The firm retail sales are booked to, looked up once per sale; null when none is active. */
+type RetailFirm = { id: string; gstNumber: string | null } | null;
+
 const returnInclude = {
   saree: true,
 } satisfies Prisma.ReturnRecordInclude;
@@ -179,8 +182,7 @@ export class SalesService {
    * untouched: it reaches a firm through its dispatch invoice instead. When no
    * firm is active the sale is simply left unconnected, exactly as before.
    */
-  private async retailFirmLink(channel: SalesChannel) {
-    const firm = await this.retailFirm(channel);
+  private retailFirmLink(firm: RetailFirm) {
     if (!firm) return {};
     return {
       firmId: firm.id,
@@ -206,7 +208,7 @@ export class SalesService {
    * allowance covers the counter rounding CGST and SGST each to the nearest
    * rupee, plus the whole-rupee split of the bill's GST across its sarees.
    */
-  private async gstFields(dto: CreateSaleDto) {
+  private gstFields(dto: CreateSaleDto, firm: RetailFirm) {
     const hasRate = dto.gstRate != null;
     const hasAmount = dto.gstAmount != null;
     if (!hasRate && !hasAmount) {
@@ -231,7 +233,6 @@ export class SalesService {
         `GST ₹${gst} does not match ${dto.gstRate}% of the taxable value ₹${(amount - gst).toFixed(2)}`,
       );
     }
-    const firm = await this.retailFirm(dto.channel);
     return {
       gstRate: dto.gstRate,
       gstAmount: gst,
@@ -329,20 +330,24 @@ export class SalesService {
     // already written instead of rejecting the piece as "already sold", so a
     // bill always ends up with every saree on it however many times it is
     // confirmed, and never with the same saree twice.
-    if (dto.billId) {
-      const already = await this.prisma.saleRecord.findFirst({
-        where: { billId: dto.billId, sareeId: dto.sareeId },
-        select: { saleRef: true },
-      });
-      if (already) return this.findOneSale(already.saleRef);
-    }
+    // The resend check and the saree's own row are independent reads, so
+    // they go to the database together rather than one after the other.
+    const [already, row] = await Promise.all([
+      dto.billId
+        ? this.prisma.saleRecord.findFirst({
+            where: { billId: dto.billId, sareeId: dto.sareeId },
+            select: { saleRef: true },
+          })
+        : null,
+      this.prisma.batchSareeRow.findUnique({ where: { sareeId: dto.sareeId } }),
+    ]);
+    if (already) return this.findOneSale(already.saleRef);
     // The real production pipeline (BatchSareeRow → QcRecord) never writes a
     // `Saree` row — that table only exists to satisfy SaleRecord/ReturnRecord's
     // FK. So availability is decided the same way InventoryService.findAll()
     // decides it: a clean QC pass, not already dispatched, not already sold,
     // not flagged for damage review — NOT gated on finishing/InventoryRecord
     // status, since a saree counts as "in stock" the moment QC passes.
-    const row = await this.prisma.batchSareeRow.findUnique({ where: { sareeId: dto.sareeId } });
     if (!row) {
       // A wholesale return was never woven here, so it has no BatchSareeRow at
       // all — it exists only as a hand-registered Saree. Once it has been sent
@@ -365,7 +370,10 @@ export class SalesService {
     if (!row.qcPassed) {
       throw new BadRequestException(`Saree ${dto.sareeId} has not passed QC yet`);
     }
-    const [dispatches, alreadySold, inventory] = await Promise.all([
+    // Every read the checks below need, in one round: the database is a
+    // region away from the server, so each read waited for in turn added
+    // its own trip to every saree on a bill.
+    const [dispatches, alreadySold, inventory, customer, firm] = await Promise.all([
       this.prisma.dispatchSaree.findMany({
         where: { sareeId: dto.sareeId },
         include: { dispatch: { select: { type: true, dispatchDate: true } } },
@@ -376,6 +384,8 @@ export class SalesService {
         orderBy: { date: "desc" },
       }),
       this.prisma.inventoryRecord.findUnique({ where: { sareeId: dto.sareeId } }),
+      this.prisma.customer.findUnique({ where: { id: dto.customerId } }),
+      this.retailFirm(dto.channel),
     ]);
     // Only a WHOLESALE dispatch takes the goods out of the business. A SHOP
     // dispatch is neither required nor a bar: the counter sells straight from
@@ -402,7 +412,6 @@ export class SalesService {
     if (inventory?.status === "DAMAGED_REVIEW_NEEDED") {
       throw new BadRequestException(`Saree ${dto.sareeId} is flagged for damage review`);
     }
-    const customer = await this.prisma.customer.findUnique({ where: { id: dto.customerId } });
     if (!customer) {
       throw new NotFoundException(`Customer ${dto.customerId} not found`);
     }
@@ -422,11 +431,11 @@ export class SalesService {
         ? (customer.code ?? businessSegment(customer.name, "Customer"))
         : (customer.code ?? nameSegment(customer.name, "Customer"));
     // Validated before a sale ref is spent on a bill that would be rejected.
-    const gst = await this.gstFields(dto);
+    const gst = this.gstFields(dto, firm);
     const payment = this.paymentFields(dto);
     const saleRef = await this.idGenerator.nextScoped(salePrefix, saleSegment);
     const sareeStatus = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
-    const firmLink = await this.retailFirmLink(dto.channel);
+    const firmLink = this.retailFirmLink(firm);
     const billing = this.billingFields(dto);
 
     await this.prisma.$transaction([
@@ -479,7 +488,7 @@ export class SalesService {
       }),
     ]);
 
-    await this.auditLog.recordAction({
+    return this.afterSaleRecorded(saleRef, dto, customer, {
       actorId: dto.actorId,
       module: "SALES",
       action: `Recorded sale ${saleRef} of saree ${dto.sareeId} (${dto.channel})`,
@@ -488,12 +497,6 @@ export class SalesService {
       recordLabel: saleRef,
       newValue: String(dto.amount),
     });
-
-    await this.notifySaleRecorded(saleRef, dto, customer);
-
-    const sale = await this.findOneSale(saleRef);
-
-    return sale;
   }
 
   /**
@@ -538,10 +541,14 @@ export class SalesService {
     ) {
       throw new BadRequestException(`Saree ${dto.sareeId} was returned to the supplier`);
     }
-    const alreadySold = await this.prisma.saleRecord.findFirst({
-      where: { sareeId: dto.sareeId },
-      orderBy: { date: "desc" },
-    });
+    const [alreadySold, customer, firm] = await Promise.all([
+      this.prisma.saleRecord.findFirst({
+        where: { sareeId: dto.sareeId },
+        orderBy: { date: "desc" },
+      }),
+      this.prisma.customer.findUnique({ where: { id: dto.customerId } }),
+      this.retailFirm(dto.channel),
+    ]);
     if (alreadySold) {
       const latestReturn = await this.prisma.returnRecord.findFirst({
         where: { sareeId: dto.sareeId },
@@ -554,7 +561,6 @@ export class SalesService {
       }
     }
 
-    const customer = await this.prisma.customer.findUnique({ where: { id: dto.customerId } });
     if (!customer) {
       throw new NotFoundException(`Customer ${dto.customerId} not found`);
     }
@@ -565,7 +571,7 @@ export class SalesService {
       );
     }
 
-    const gst = await this.gstFields(dto);
+    const gst = this.gstFields(dto, firm);
     const payment = this.paymentFields(dto);
     const salePrefix = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
     const saleSegment =
@@ -574,7 +580,7 @@ export class SalesService {
         : (customer.code ?? nameSegment(customer.name, "Customer"));
     const saleRef = await this.idGenerator.nextScoped(salePrefix, saleSegment);
     const sareeStatus = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
-    const firmLink = await this.retailFirmLink(dto.channel);
+    const firmLink = this.retailFirmLink(firm);
     const billing = this.billingFields(dto);
     const weightG = piece.weight ? Number(piece.weight.replace(/g$/i, "")) || null : null;
 
@@ -613,7 +619,7 @@ export class SalesService {
       }),
     ]);
 
-    await this.auditLog.recordAction({
+    return this.afterSaleRecorded(saleRef, dto, customer, {
       actorId: dto.actorId,
       module: "SALES",
       action: `Recorded sale ${saleRef} of external saree ${dto.sareeId} (${dto.channel})`,
@@ -622,10 +628,6 @@ export class SalesService {
       recordLabel: saleRef,
       newValue: String(dto.amount),
     });
-
-    await this.notifySaleRecorded(saleRef, dto, customer);
-
-    return this.findOneSale(saleRef);
   }
 
   /**
@@ -644,7 +646,10 @@ export class SalesService {
       );
     }
 
-    const customer = await this.prisma.customer.findUnique({ where: { id: dto.customerId } });
+    const [customer, firm] = await Promise.all([
+      this.prisma.customer.findUnique({ where: { id: dto.customerId } }),
+      this.retailFirm(dto.channel),
+    ]);
     if (!customer) {
       throw new NotFoundException(`Customer ${dto.customerId} not found`);
     }
@@ -661,11 +666,11 @@ export class SalesService {
         ? (customer.code ?? businessSegment(customer.name, "Customer"))
         : (customer.code ?? nameSegment(customer.name, "Customer"));
     // Validated before a sale ref is spent on a bill that would be rejected.
-    const gst = await this.gstFields(dto);
+    const gst = this.gstFields(dto, firm);
     const payment = this.paymentFields(dto);
     const saleRef = await this.idGenerator.nextScoped(salePrefix, saleSegment);
     const sareeStatus = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
-    const firmLink = await this.retailFirmLink(dto.channel);
+    const firmLink = this.retailFirmLink(firm);
     const billing = this.billingFields(dto);
 
     await this.prisma.$transaction([
@@ -692,7 +697,7 @@ export class SalesService {
       }),
     ]);
 
-    await this.auditLog.recordAction({
+    return this.afterSaleRecorded(saleRef, dto, customer, {
       actorId: dto.actorId,
       module: "SALES",
       action: `Recorded sale ${saleRef} of returned saree ${dto.sareeId} (${dto.channel})`,
@@ -701,10 +706,29 @@ export class SalesService {
       recordLabel: saleRef,
       newValue: String(dto.amount),
     });
+  }
 
-    await this.notifySaleRecorded(saleRef, dto, customer);
-
-    return this.findOneSale(saleRef);
+  /**
+   * Everything that follows a committed sale: its audit entry, its line on
+   * the admin feed, and the sale read back for the till. None of the three
+   * needs another's result, so they run side by side — one after the other,
+   * each a trip to a database a region away, they were most of the time the
+   * counter spent waiting on every saree of a bill. The feed entry is still
+   * finished before this answers, so the next saree's request can never race
+   * it on the bill's shared notification.
+   */
+  private async afterSaleRecorded(
+    saleRef: string,
+    dto: CreateSaleDto,
+    customer: { name: string; phone: string | null },
+    audit: Parameters<AuditLogService["recordAction"]>[0],
+  ) {
+    const [, , sale] = await Promise.all([
+      this.auditLog.recordAction(audit),
+      this.notifySaleRecorded(saleRef, dto, customer),
+      this.findOneSale(saleRef),
+    ]);
+    return sale;
   }
 
   /**

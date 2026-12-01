@@ -30,9 +30,13 @@ interface NewSaleSuccessViewProps {
   gst?: RetailBillGst;
   /** One SaleRecord ref per saree, in the order the backend recorded them. */
   saleRefs: string[];
+  /** The bill's own id, shared by every sale on it — looked up directly. */
+  billId?: string;
   fmtPrice: (n: number) => string;
   onShowBill: () => void;
   onResetSale: () => void;
+  /** Called once the first send has finished, whether or not it went out. */
+  onSendSettled?: () => void;
 }
 
 /**
@@ -45,6 +49,9 @@ function hasSendablePhone(phone: string): boolean {
   return /\d/.test(phone.trim());
 }
 
+/** How the WhatsApp copies are drawn — see exportDocumentPdfBlob's options. */
+const WHATSAPP_PDF = { scale: 2, jpegQuality: 0.85 };
+
 export function NewSaleSuccessView({
   lines,
   custName,
@@ -54,12 +61,15 @@ export function NewSaleSuccessView({
   billDiscount,
   gst,
   saleRefs,
+  billId,
   fmtPrice,
   onShowBill,
   onResetSale,
+  onSendSettled,
 }: NewSaleSuccessViewProps) {
   const [sending, setSending] = React.useState(false);
   const [sent, setSent] = React.useState(false);
+  const settledOnce = React.useRef(false);
 
   const hasPhone = hasSendablePhone(phone);
   const canSend = saleRefs.length > 0;
@@ -76,7 +86,11 @@ export function NewSaleSuccessView({
       // put that piece on a customer's bill and charged for it (bill
       // RETAIL-H-144-001, ₹74,046 printed against ₹66,338 of sales). Reading
       // the sales back means the copy that goes out is the copy the shop has.
-      const bill = await salesApi.findBill(billRef);
+      // By the bill's id when the till has it: a saleRef costs the server two
+      // extra lookups to find the bill it belongs to. Priority, because the
+      // stock lists reloading after a sale would otherwise hold every request
+      // slot while the counter waits on this.
+      const bill = await salesApi.findBill(billId ?? billRef, { priority: true });
       const recorded = toRetailBillDocumentData(bill);
 
       // The same document the Print button shows, rasterised to a PDF for
@@ -86,13 +100,18 @@ export function NewSaleSuccessView({
       const billFor = (copy: "customer" | "admin") => (
         <RetailBillDocument copy={copy} firm={DEFAULT_LETTERHEAD_FIRM} {...recorded} />
       );
+      // Both copies are read on a phone, so they are drawn at WHATSAPP_PDF
+      // rather than download quality: under half the pixels to rasterise and
+      // a fraction of the bytes to upload over the shop's connection.
       const pdf = await exportDocumentPdfBlob(billFor("customer"), {
         fileName: billRef,
         title: `Retail Bill ${billRef}`,
+        ...WHATSAPP_PDF,
       });
       const adminPdf = await exportDocumentPdfBlob(billFor("admin"), {
         fileName: `${billRef}-admin`,
         title: `Retail Bill ${billRef} (Admin)`,
+        ...WHATSAPP_PDF,
       });
 
       // The total is declared with the upload: the server cannot read inside
@@ -136,6 +155,10 @@ export function NewSaleSuccessView({
       toast.error(message, { id: toastId });
     } finally {
       setSending(false);
+      if (!settledOnce.current) {
+        settledOnce.current = true;
+        onSendSettled?.();
+      }
     }
   };
 

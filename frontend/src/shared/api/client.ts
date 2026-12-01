@@ -26,6 +26,12 @@ export const SLOW_REQUEST_TIMEOUT_MS = 90_000;
 
 export interface RequestOptions {
   timeoutMs?: number;
+  /**
+   * Send ahead of queued background reads (see requestQueue.ts). Writes and
+   * scans already are; this is for a read someone is standing at the counter
+   * waiting on.
+   */
+  priority?: boolean;
 }
 
 interface ApiSuccessBody<T> {
@@ -248,11 +254,12 @@ function parseErrorBody(body: unknown, status: number): ApiError {
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
-  timeoutMs = REQUEST_TIMEOUT_MS
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  priority = false
 ): Promise<Response> {
   // Wait for a free slot first (see requestQueue.ts) — the timeout and the
   // "still working…" hint only start once the request is actually sent.
-  const release = await acquireSlot(isPriorityRequest(url, init.method));
+  const release = await acquireSlot(priority || isPriorityRequest(url, init.method));
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   const requestId = notifyRequestStarted();
@@ -305,7 +312,8 @@ async function request<T>(path: string, init?: RequestInit, opts?: RequestOption
           ...init?.headers,
         },
       },
-      opts?.timeoutMs
+      opts?.timeoutMs,
+      opts?.priority
     )
   );
 
@@ -321,7 +329,8 @@ async function requestForm<T>(path: string, formData: FormData, opts?: RequestOp
         headers: { ...getAuthHeaders() },
         body: formData,
       },
-      opts?.timeoutMs
+      opts?.timeoutMs,
+      opts?.priority
     )
   );
 
@@ -329,7 +338,7 @@ async function requestForm<T>(path: string, formData: FormData, opts?: RequestOp
 }
 
 export const apiClient = {
-  get: <T>(path: string) => request<T>(path),
+  get: <T>(path: string, opts?: RequestOptions) => request<T>(path, undefined, opts),
   post: <T>(path: string, payload: unknown, opts?: RequestOptions) =>
     request<T>(path, { method: "POST", body: JSON.stringify(payload) }, opts),
   patch: <T>(path: string, payload: unknown) =>
