@@ -12,7 +12,9 @@ import compression from "compression";
 import { ValidationPipe } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { NestFactory } from "@nestjs/core";
+import type { NestExpressApplication } from "@nestjs/platform-express";
 import { AppModule } from "./app.module";
+import { trustProxyHops } from "./common/http/trust-proxy";
 import { AllExceptionsFilter } from "./common/filters/all-exceptions.filter";
 import { validationExceptionFactory } from "./common/errors/validation-exception.factory";
 import { initSentry } from "./common/observability/sentry";
@@ -21,8 +23,11 @@ import { ResponseInterceptor } from "./common/interceptors/response.interceptor"
 
 async function bootstrap() {
   initSentry();
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create<NestExpressApplication>(AppModule);
   const configService = app.get(ConfigService);
+  // The real client address behind Render's load balancer, so per-IP rate
+  // limits are per person, not one shared bucket (see trust-proxy.ts).
+  app.set("trust proxy", trustProxyHops(configService.get<string>("TRUST_PROXY_HOPS")));
 
   // Standard security headers (HSTS, X-Content-Type-Options, X-Frame-Options,
   // etc.) — cheap, no behavior change for legitimate clients. Cross-Origin-

@@ -23,6 +23,7 @@
     "start:prod": "node dist/main.js",
     "dev": "nest start --watch",
     "build": "prisma generate && nest build",
+    "build:deploy": "npm run build && npm run db:migrate:deploy",
     "postinstall": "prisma generate",
     "lint": "eslint \"{src,test,prisma}/**/*.ts\" \"prisma.config.ts\"",
     "lint:fix": "eslint \"{src,test,prisma}/**/*.ts\" \"prisma.config.ts\" --fix",

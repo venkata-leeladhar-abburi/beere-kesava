@@ -10,6 +10,9 @@ export function initSentry(): void {
   Sentry.init({
     dsn,
     environment: process.env.NODE_ENV ?? "development",
+    // The deployed commit (Render sets RENDER_GIT_COMMIT), so an issue names
+    // the deploy that introduced it.
+    release: process.env.RENDER_GIT_COMMIT || undefined,
     tracesSampleRate: Number(process.env.SENTRY_TRACES_SAMPLE_RATE ?? 0),
   });
 }

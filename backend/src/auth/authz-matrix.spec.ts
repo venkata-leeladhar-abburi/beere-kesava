@@ -142,6 +142,9 @@ describe("authz matrix / guard coverage", () => {
     // able to mark one read. Ownership is the correct control and now lives
     // in NotificationsService.markRead().
     "PATCH /notifications/:id/read",
+    // Every role's app keeps its own session alive while someone is using
+    // it. It reads and changes nothing but the caller's own lastSeenAt.
+    "POST /auth/heartbeat",
     // Every role must be able to end its own session, so a role list would
     // name all of them. The control that matters is scope, not membership:
     // the handler closes the caller's own session using the id from their

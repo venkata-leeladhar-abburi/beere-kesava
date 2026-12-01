@@ -13,6 +13,15 @@ name: Nightly database backup
 #   R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BACKUP_BUCKET
 #                         a bucket for backups only, with no public access
 # Skipped while BACKUP_DATABASE_URL is missing.
+#
+# Second copy, off Cloudflare (optional): the same encrypted file also goes to
+# a Backblaze B2 bucket, so one locked or compromised Cloudflare account can't
+# take the uploads and every backup with it. Add all four to switch it on:
+#   B2_KEY_ID, B2_APPLICATION_KEY   an application key limited to that bucket
+#   B2_BUCKET                       a private bucket for backups only
+#   B2_ENDPOINT                     the bucket's S3 endpoint, with https://,
+#                                   e.g. https://s3.us-east-005.backblazeb2.com
+# Skipped while B2_BUCKET is missing. 30 days kept there too.
 # Restoring by hand: docs/DEPLOY_RUNBOOK.md, "Restoring a backup".
 on:
   schedule:
@@ -29,6 +38,7 @@ jobs:
     timeout-minutes: 30
     env:
       HAS_DB: ${{ secrets.BACKUP_DATABASE_URL != '' }}
+      HAS_B2: ${{ secrets.B2_BUCKET != '' }}
       BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
       AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -61,6 +71,26 @@ jobs:
       - name: Upload to R2
         if: env.HAS_DB == 'true'
         run: aws s3 cp "out/${{ steps.dump.outputs.name }}" "s3://$BUCKET/$PREFIX/" --endpoint-url "$R2_ENDPOINT" --only-show-errors
+
+      - name: Copy to Backblaze B2
+        if: env.HAS_DB == 'true' && env.HAS_B2 == 'true'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_APPLICATION_KEY }}
+          B2_BUCKET: ${{ secrets.B2_BUCKET }}
+          B2_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
+        # B2 signs requests with the region named in its endpoint
+        # (s3.<region>.backblazeb2.com), so it is read from there.
+        run: |
+          export AWS_DEFAULT_REGION=$(echo "$B2_ENDPOINT" | sed -E 's#^https?://s3\.([^.]+)\..*#\1#')
+          aws s3 cp "out/${{ steps.dump.outputs.name }}" "s3://$B2_BUCKET/$PREFIX/" --endpoint-url "$B2_ENDPOINT" --only-show-errors
+          cutoff=$(date -u -d '30 days ago' +%Y-%m-%dT%H:%M:%S)
+          aws s3api list-objects-v2 --bucket "$B2_BUCKET" --prefix "$PREFIX/" --endpoint-url "$B2_ENDPOINT" \
+            --query "Contents[?LastModified<'$cutoff'].Key" --output text \
+            | tr '\t' '\n' | grep -v '^None$' | grep . | while read -r key; do
+                echo "deleting $key"
+                aws s3 rm "s3://$B2_BUCKET/$key" --endpoint-url "$B2_ENDPOINT" --only-show-errors
+              done || true
 
       - name: Prove it restores
         if: env.HAS_DB == 'true'

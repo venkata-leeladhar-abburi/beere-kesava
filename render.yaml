@@ -7,10 +7,15 @@ services:
     # ap-south-1). A service's region can't be changed after creation.
     region: singapore
     rootDir: backend
-    buildCommand: npm install --include=dev && npm run build
-    # Free plan: no preDeployCommand here (Render ignores/rejects it on free
-    # instances). Run `npm run db:migrate:deploy` from your machine before any
-    # deploy that adds a migration.
+    # The build also applies pending migrations (build:deploy), because the
+    # free plan has no preDeployCommand and running them by hand before every
+    # deploy is a step that gets forgotten — code then goes live against a
+    # schema it doesn't match. A failed migration fails the build, so the
+    # running version keeps serving. Safe because migrations are additive
+    # (docs/DB_MIGRATIONS.md: expand/contract), so the old code still runs
+    # on the migrated schema for the moments until the new one replaces it.
+    # Needs DIRECT_URL set on the service (it is, below).
+    buildCommand: npm install --include=dev && npm run build:deploy
     startCommand: npm run start:prod
     healthCheckPath: /health
     envVars:

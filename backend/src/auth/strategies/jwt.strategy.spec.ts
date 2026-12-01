@@ -46,7 +46,11 @@ describe("JwtStrategy", () => {
 
   beforeEach(() => {
     mockPrisma = {
-      authSession: { findUnique: jest.fn(), update: jest.fn().mockResolvedValue({}) },
+      authSession: {
+        findUnique: jest.fn(),
+        update: jest.fn().mockResolvedValue({}),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
     };
     strategy = new JwtStrategy(mockPrisma as PrismaService);
   });
@@ -129,9 +133,30 @@ describe("JwtStrategy", () => {
     await strategy.validate(bearerGet, payload);
     expect(mockPrisma.authSession.update).not.toHaveBeenCalled();
 
-    mockPrisma.authSession.findUnique.mockResolvedValue(session({ lastSeenAt: new Date(0) }));
+    const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000);
+    mockPrisma.authSession.findUnique.mockResolvedValue(session({ lastSeenAt: minutesAgo(3) }));
     await strategy.validate(bearerGet, payload);
     expect(mockPrisma.authSession.update).toHaveBeenCalledTimes(1);
+  });
+
+  describe("idle limit", () => {
+    const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000);
+
+    it("keeps a session used within the last 15 minutes", async () => {
+      mockPrisma.authSession.findUnique.mockResolvedValue(session({ lastSeenAt: minutesAgo(14) }));
+      await expect(strategy.validate(bearerGet, payload)).resolves.toMatchObject({ id: "user-123" });
+      expect(mockPrisma.authSession.updateMany).not.toHaveBeenCalled();
+    });
+
+    it("ends a session left unused for longer, and records why", async () => {
+      mockPrisma.authSession.findUnique.mockResolvedValue(session({ lastSeenAt: minutesAgo(16) }));
+
+      await rejectsWith(strategy.validate(bearerGet, payload), 401, "AUTH_SESSION_EXPIRED");
+      expect(mockPrisma.authSession.updateMany).toHaveBeenCalledWith({
+        where: { id: "sess-1", revokedAt: null },
+        data: { revokedAt: expect.any(Date), revokedReason: "IDLE" },
+      });
+    });
   });
 
   describe("CSRF on cookie-authenticated requests", () => {

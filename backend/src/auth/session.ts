@@ -41,12 +41,27 @@ export const SessionEndReason = {
   LOGOUT: "LOGOUT",
   REVOKED: "REVOKED",
   DEACTIVATED: "DEACTIVATED",
+  IDLE: "IDLE",
 } as const;
 export type SessionEndReason = (typeof SessionEndReason)[keyof typeof SessionEndReason];
 
-// lastSeenAt is for the "active sessions" list, not an audit trail, so it is
-// refreshed at most this often rather than costing a write on every request.
-const LAST_SEEN_REFRESH_MS = 5 * 60_000;
+// lastSeenAt is refreshed at most this often rather than costing a write on
+// every request. It has to stay well inside SESSION_IDLE_LIMIT_MS, since it is
+// also what the idle limit is measured from.
+const LAST_SEEN_REFRESH_MS = 2 * 60_000;
+
+/**
+ * A session nobody has used for this long is ended by the server itself.
+ *
+ * The app logs a person out after 5 idle minutes (frontend IdleLogout), but
+ * that only runs while the app is open: a laptop closed mid-session, or a
+ * token copied off a device, used to stay valid for ever. While someone is
+ * working the app sends POST /auth/heartbeat every few minutes, so this only
+ * ever ends a session that really has been left — the margin over 5 minutes
+ * covers the heartbeat interval and LAST_SEEN_REFRESH_MS.
+ */
+export const SESSION_IDLE_LIMIT_MS = 15 * 60_000;
+const IDLE_MESSAGE = "You were signed out after a period of inactivity. Please sign in again.";
 
 /**
  * AUTH_SESSION_EXPIRED, not AUTH_REQUIRED: the frontend tears the session
@@ -101,6 +116,12 @@ export async function resolveSession(
   });
   if (!session || session.revokedAt) {
     throw sessionEnded("You were signed out on this device. Please sign in again.");
+  }
+  if (Date.now() - session.lastSeenAt.getTime() > SESSION_IDLE_LIMIT_MS) {
+    // Recorded as ended, so the Signed-in Devices list stops showing it and a
+    // later request with the same token gets the plain "signed out" answer.
+    await revokeSessions(prisma, { id: session.id }, SessionEndReason.IDLE);
+    throw sessionEnded(IDLE_MESSAGE);
   }
 
   let resolved: AuthenticatedUser;
@@ -184,8 +205,9 @@ export function sessionCookieOptions(): CookieOptions {
     secure: process.env.NODE_ENV === "production",
     sameSite: "lax",
     path: "/",
-    // Sessions end on logout or revocation, not on a clock. 400 days is the
-    // longest lifetime browsers will honour.
+    // The cookie outlives the session on purpose: the session itself ends on
+    // logout, revocation or SESSION_IDLE_LIMIT_MS, checked on every request.
+    // 400 days is the longest lifetime browsers will honour.
     maxAge: 400 * 24 * 60 * 60 * 1000,
   };
 }

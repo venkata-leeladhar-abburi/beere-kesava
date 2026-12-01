@@ -93,4 +93,7 @@ export const authApi = {
   /** Ends the session on the server, so the token stops working everywhere.
    *  Needs the token, so it must be called before local credentials are cleared. */
   logout: () => apiClient.post<{ ok: boolean }>("/auth/logout", {}),
+  /** "Still here" while someone is using the app: keeps the server from
+   *  ending the session as idle (see backend auth/session.ts). */
+  heartbeat: () => apiClient.post<{ ok: boolean }>("/auth/heartbeat", {}),
 };

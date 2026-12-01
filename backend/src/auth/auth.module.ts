@@ -27,9 +27,10 @@ const e2eTestMode = isE2eTestModeEnabled();
     // The location check on request-otp / verify-otp / switch-role.
     GeofenceModule,
     PassportModule.register({ defaultStrategy: "jwt" }),
-    // No expiresIn: per product decision, a session lasts until the user
-    // explicitly logs out, not on a fixed clock — the frontend's own
-    // idle-timeout auto-logout was removed for the same reason.
+    // No expiresIn: the token never expires by itself. The session behind it
+    // does — on logout, admin revocation, or after SESSION_IDLE_LIMIT_MS
+    // unused (auth/session.ts) — and the app logs out after 5 idle minutes
+    // (frontend IdleLogout).
     JwtModule.register({
       // Resolved (and validated for production) once in ./jwt-secret.
       secret: JWT_SECRET,

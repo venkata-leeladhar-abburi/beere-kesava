@@ -1,4 +1,5 @@
 import React from "react";
+import { reportError } from "../app/sentry";
 
 interface Props {
   children: React.ReactNode;
@@ -39,7 +40,13 @@ export class ErrorBoundary extends React.Component<Props, State> {
     return { error };
   }
 
-  override componentDidUpdate(prevProps: Props) {
+  // Sent to Sentry: React swallows a caught render error in production, so
+  // this is the only place it can be reported from.
+  override componentDidCatch(error: Error, info: React.ErrorInfo) {
+    reportError(error, info.componentStack);
+  }
+
+    override componentDidUpdate(prevProps: Props) {
     if (!this.state.error || !this.props.resetKeys) return;
     const changed = this.props.resetKeys.some((key, i) => key !== prevProps.resetKeys?.[i]);
     if (changed) this.setState({ error: null });

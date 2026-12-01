@@ -1,4 +1,4 @@
-import { Body, Controller, Headers, Post, Res } from "@nestjs/common";
+import { Body, Controller, Headers, HttpCode, Post, Res } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
 import type { Response } from "express";
 import { CurrentUser } from "./decorators/current-user.decorator";
@@ -71,8 +71,8 @@ export class AuthController {
   }
 
   // Not @Public(): a logout has to name the session it is closing, which
-  // means it needs the token. Sessions have no expiry (see auth.module.ts),
-  // so this, or an admin revoking it, is the only thing that ends one.
+  // means it needs the token. A session ends here, when an admin revokes it,
+  // or after SESSION_IDLE_LIMIT_MS unused (see session.ts).
   @Post("logout")
   async logout(
     @CurrentUser() user: AuthenticatedUser,
@@ -84,5 +84,19 @@ export class AuthController {
     const { maxAge: _maxAge, ...cookie } = sessionCookieOptions();
     res.clearCookie(SESSION_COOKIE, cookie);
     return result;
+  }
+
+  /**
+   * "Still here" from an app someone is actively using. Authenticating the
+   * request is the whole job: it refreshes the session's lastSeenAt, so a
+   * person reading a long report — moving the mouse but loading nothing —
+   * isn't ended by the server's idle limit while the app considers them
+   * active. Not throttled tighter than the default: it is one call per user
+   * every few minutes.
+   */
+  @Post("heartbeat")
+  @HttpCode(200)
+  heartbeat() {
+    return { ok: true };
   }
 }

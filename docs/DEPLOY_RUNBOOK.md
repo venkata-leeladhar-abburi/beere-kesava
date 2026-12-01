@@ -6,7 +6,7 @@
 3. Take a manual DB backup if the migration drops/alters anything.
 
 ## Deploy
-Render builds, runs `npm run db:migrate:deploy` (paid plans: `preDeployCommand`; free plan: run it by hand first), then starts the app. `/health` gates the switch-over.
+Render builds with `npm run build:deploy`, which also runs `npm run db:migrate:deploy`, so pending migrations are applied on every deploy (a failed migration fails the build and the running version stays up), then starts the app. `/health` gates the switch-over.
 
 ## Rollback
 - **Code only:** Render → Deploys → redeploy the previous successful deploy.
@@ -20,6 +20,11 @@ same file is restored into a throwaway Postgres in the same run. A green run
 means last night's backup restores. Its secrets are listed at the top of the
 workflow. Keep a copy of `BACKUP_PASSPHRASE` outside GitHub: without it no
 backup can be decrypted.
+
+When the `B2_*` secrets are set, the same encrypted file is also copied to a
+Backblaze B2 bucket (also 30 days kept), so the backups survive losing the
+Cloudflare account. Restoring from B2 works the same way: download the file
+from the bucket's `backups/db/` folder in the Backblaze web console.
 
 ## Restoring a backup
 1. Download the file you want from R2 (`backups/db/bk-<timestamp>.dump.enc`).

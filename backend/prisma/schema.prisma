@@ -1953,8 +1953,9 @@ model AuthSession {
   // Refreshed at most every few minutes (see auth/session.ts), not per request.
   lastSeenAt    DateTime  @default(now())
   revokedAt     DateTime?
-  // "LOGOUT" (the person signed out), "REVOKED" (an admin ended it) or
-  // "DEACTIVATED" (the account was switched off).
+  // "LOGOUT" (the person signed out), "REVOKED" (an admin ended it),
+  // "DEACTIVATED" (the account was switched off) or "IDLE" (unused past
+  // SESSION_IDLE_LIMIT_MS in auth/session.ts).
   revokedReason String?
 
   @@index([userId])
