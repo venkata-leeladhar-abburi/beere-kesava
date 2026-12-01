@@ -93,6 +93,12 @@ jobs:
         # B2 signs requests with the region named in its endpoint
         # (s3.<region>.backblazeb2.com), so it is read from there.
         run: |
+          # Accept the endpoint with or without https://, as Backblaze shows it.
+          case "$B2_ENDPOINT" in http://*|https://*) ;; *) B2_ENDPOINT="https://$B2_ENDPOINT" ;; esac
+          if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; then
+            echo "::error::B2_KEY_ID or B2_APPLICATION_KEY is empty. Paste both again from the Backblaze key."
+            exit 1
+          fi
           export AWS_DEFAULT_REGION=$(echo "$B2_ENDPOINT" | sed -E 's#^https?://s3\.([^.]+)\..*#\1#')
           aws s3 cp "out/${{ steps.dump.outputs.name }}" "s3://$B2_BUCKET/$PREFIX/" --endpoint-url "$B2_ENDPOINT" --only-show-errors
           cutoff=$(date -u -d '30 days ago' +%Y-%m-%dT%H:%M:%S)
