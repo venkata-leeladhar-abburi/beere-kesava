@@ -20,7 +20,7 @@ import {
 import { NewSaleBillModal } from "./NewSaleBillModal";
 import { NewSaleSuccessView } from "./NewSaleSuccessView";
 import { SalePaymentPicker } from "./SalePaymentPicker";
-import { checkSplit, deductRecorded, type SplitDraftRow } from "./splitPaymentDraft";
+import { checkSplit, type SplitDraftRow } from "./splitPaymentDraft";
 import { CustomerSelectStep, Customer, isPhoneEntryComplete } from "./CustomerSelectStep";
 import { ScanSareeStep } from "./ScanSareeStep";
 import {
@@ -55,7 +55,8 @@ import { ApiError, isRetryable } from "../../../../shared/api/client";
 import { scanApi } from "../../../../shared/api/scan";
 import {
   salesApi,
-  type CreateSalePayload,
+  type BillLinePayload,
+  type CreateBillPayload,
   type BackendSaleRecord,
 } from "../../../../shared/api/sales";
 import { Button } from "../../../../shared/ui/primitives";
@@ -71,20 +72,19 @@ import {
 } from "@/lib/domain/salePayment";
 
 /**
- * Writes one saree's sale, sending it again when the connection failed rather
- * than the server. Safe to repeat because the write is idempotent per bill:
- * a request the server committed before its answer was lost comes back as
- * that same sale (see SalesService.createSale). This is what carries a bill
- * over the shop's Wi-Fi dropping to mobile data mid-checkout, instead of
- * leaving the sarees that were in flight off the bill.
+ * Saves the whole bill in one request, sending it again when the connection
+ * failed rather than the server. Safe to repeat because the server keys the
+ * bill on its id: a request it committed before its answer was lost comes
+ * back as the same sales (see SalesService.createBill). This is what carries
+ * a bill over the shop's Wi-Fi dropping to mobile data mid-checkout.
  */
-async function createSaleResilient(
-  payload: CreateSalePayload,
+async function createBillResilient(
+  payload: CreateBillPayload,
   attempts = 3
-): Promise<BackendSaleRecord> {
+): Promise<BackendSaleRecord[]> {
   for (let attempt = 1; ; attempt++) {
     try {
-      return await salesApi.create(payload);
+      return await salesApi.createBill(payload);
     } catch (err) {
       if (attempt >= attempts || !isRetryable(err)) throw err;
       // Long enough for a network hand-over to finish settling.
@@ -450,9 +450,9 @@ export function NewSaleFlow() {
     setCustSearch("");
   };
 
-  // One id per bill, sent with every saree on it so the admin feed gets a
-  // single notification for the bill. Kept across a retry after a partial
-  // failure, so the sarees that go through second time join the same one.
+  // The bill's own id, sent with the whole bill. Kept across a failed
+  // attempt, so confirming again sends the same bill: one the server saved
+  // before its answer was lost comes back as those sales, never twice.
   const billId = useRef<string | null>(null);
 
   // The Customer record created for a new walk-in on this sale. Kept across a
@@ -461,14 +461,12 @@ export function NewSaleFlow() {
   // created with — editing either one means a different customer.
   const createdCustomer = useRef<{ key: string; id: string } | null>(null);
 
-  // Every saree recorded against this bill so far, kept across a retry after
-  // a partial failure so the bill prints complete rather than showing only
-  // whatever went through on the last attempt.
+  // The sarees the server recorded on this bill, with what each was charged —
+  // what the success screen and the printed bill are drawn from.
   const recordedLines = useRef<RecordedLine[]>([]);
-  // The bill discount as it was labelled on the first attempt — a later
-  // attempt only carries whatever the recorded sarees left of it.
+  // How the bill discount was labelled on the recorded sales.
   const recordedNote = useRef<string | undefined>(undefined);
-  // The shop's own GSTIN, as the first recorded saree reported it.
+  // The shop's own GSTIN, as the recorded sales carry it.
   const recordedSeller = useRef<string | undefined>(undefined);
 
   const resetSale = () => {
@@ -1043,13 +1041,10 @@ export function NewSaleFlow() {
                 );
                 return;
               }
-              // A bill is written one saree at a time, so starting one with
-              // no connection at all only gets part of it recorded. Say so
-              // before anything is written rather than after.
+              // Nothing can be saved without a connection; say so straight
+              // away rather than after three retries.
               if (typeof navigator !== "undefined" && navigator.onLine === false) {
-                setSubmitError(
-                  "You appear to be offline — reconnect before confirming, or only part of this bill will be recorded."
-                );
+                setSubmitError("You appear to be offline — reconnect, then confirm the sale.");
                 return;
               }
               setIsSubmitting(true);
@@ -1076,15 +1071,12 @@ export function NewSaleFlow() {
                   }
                   customerId = createdCustomer.current.id;
                 }
-                // The backend records one SaleRecord per saree, so a basket
-                // is submitted line by line. Sequential, not parallel: each
-                // call mutates that saree's inventory status, and a partial
-                // failure has to name exactly which pieces did go through.
-                // Ids recorded on THIS attempt — what the basket and the
-                // discounts have to be trimmed by if the attempt fails part
-                // way. The bill itself is built from `recordedLines`, which
-                // also holds whatever earlier attempts got through.
-                const recorded: string[] = [];
+                // The whole bill goes in one request and is recorded
+                // all-or-nothing (SalesService.createBill), so a failure
+                // leaves nothing half-saved: the basket stays as it is and
+                // confirming again sends the same bill. The id is kept across
+                // attempts, so a bill whose answer was lost comes back as
+                // the sales already saved instead of being written twice.
                 billId.current ??= crypto.randomUUID();
                 // The bill discount is shared out across the sarees so each
                 // saree's recorded amount is what was really paid for it, and
@@ -1093,7 +1085,6 @@ export function NewSaleFlow() {
                 const billNote = billOff
                   ? `bill discount ${billDiscountLabel(billDiscount) ?? fmtPrice(billOff)}`
                   : undefined;
-                recordedNote.current ??= billNote;
                 // GST is worked out once on the whole bill, then shared
                 // across the sarees by their taxable value, so the recorded
                 // GST adds up to exactly what the bill prints.
@@ -1130,82 +1121,64 @@ export function NewSaleFlow() {
                 }
                 const customerGstin =
                   tax && gst.gstin.trim() ? normalizeGstin(gst.gstin) : undefined;
-                try {
-                  for (const [i, line] of cart.entries()) {
-                    const lineGst = tax ? gstShares[i]! : 0;
-                    const shares = legShares[i] ?? [];
-                    const sale = await createSaleResilient({
-                      sareeId: line.id,
-                      channel: "RETAIL",
-                      // What was paid for this saree — GST included.
-                      amount: lineAmounts[i]!,
-                      customerId,
-                      ...(split
-                        ? shares.length > 0
-                          ? {
-                              paymentMethod: SPLIT_PAYMENT,
-                              payments: shares.map((l) => ({
-                                method: l.method,
-                                amount: l.amount,
-                                reference: l.reference ?? undefined,
-                              })),
-                            }
-                          : // A free piece on a split bill has nothing to share
-                            // out; it is booked to the bill's main method.
-                            { paymentMethod: payLegs[0]?.method }
-                        : {
-                            paymentMethod: payment ?? undefined,
-                            paymentRef: payRef.trim() || undefined,
-                          }),
-                      originalPrice: line.originalPrice,
-                      discountNote:
-                        [discountLabel(line), billShares[i] ? billNote : undefined]
-                          .filter(Boolean)
-                          .join(" + ") || undefined,
-                      billId: billId.current,
-                      ...(tax ? { gstRate: tax.rate, gstAmount: lineGst, customerGstin } : {}),
-                    });
-                    recorded.push(line.id);
-                    // A sale already on this bill — the server hands back the
-                    // first write for a repeat of (bill, saree) — is never
-                    // printed or charged a second time.
-                    if (recordedLines.current.some((r) => r.saleRef === sale.saleRef)) continue;
-                    recordedLines.current.push({
-                      line,
-                      saleRef: sale.saleRef,
-                      amount: lineAmounts[i]!,
-                      billShare: billShares[i]!,
-                      gstShare: lineGst,
-                      legs: shares,
-                    });
-                    recordedSeller.current ??= sale.sellerGstin ?? undefined;
-                  }
-                } catch (err) {
-                  if (recorded.length > 0) {
-                    refreshStock();
-                    // A flat ₹ bill discount was partly used up by the sarees
-                    // that went through; only the rest applies to the retry.
-                    // A % discount re-applies to what is left unchanged.
-                    if (billDiscount.mode === "amount" && billOff) {
-                      const used = billShares.slice(0, recorded.length).reduce((a, b) => a + b, 0);
-                      setBillDiscount({ mode: "amount", value: Math.max(0, billOff - used) });
-                    }
-                    setCart((prev) => prev.filter((l) => !recorded.includes(l.id)));
-                    // Likewise only what the recorded sarees did not already
-                    // cover is left to collect on each method.
-                    if (split) {
-                      setSplitRows((prev) =>
-                        deductRecorded(prev, legShares.slice(0, recorded.length).flat(), total)
-                      );
-                    }
+                const lines: BillLinePayload[] = cart.map((line, i) => {
+                  const shares = legShares[i] ?? [];
+                  return {
+                    sareeId: line.id,
+                    // What was paid for this saree — GST included.
+                    amount: lineAmounts[i]!,
+                    ...(split
+                      ? shares.length > 0
+                        ? {
+                            paymentMethod: SPLIT_PAYMENT,
+                            payments: shares.map((l) => ({
+                              method: l.method,
+                              amount: l.amount,
+                              reference: l.reference ?? undefined,
+                            })),
+                          }
+                        : // A free piece on a split bill has nothing to share
+                          // out; it is booked to the bill's main method.
+                          { paymentMethod: payLegs[0]?.method }
+                      : {
+                          paymentMethod: payment ?? undefined,
+                          paymentRef: payRef.trim() || undefined,
+                        }),
+                    originalPrice: line.originalPrice,
+                    discountNote:
+                      [discountLabel(line), billShares[i] ? billNote : undefined]
+                        .filter(Boolean)
+                        .join(" + ") || undefined,
+                    ...(tax ? { gstRate: tax.rate, gstAmount: gstShares[i]!, customerGstin } : {}),
+                  };
+                });
+                const sales = await createBillResilient({
+                  billId: billId.current,
+                  channel: "RETAIL",
+                  customerId,
+                  lines,
+                });
+                // Matched by saree, falling back to basket order for a tag the
+                // server read under its saree's current code.
+                const bySaree = new Map(sales.map((sale) => [sale.sareeId, sale]));
+                recordedLines.current = cart.map((line, i) => {
+                  const sale = bySaree.get(line.id) ?? sales[i];
+                  if (!sale) {
                     throw new Error(
-                      `Recorded ${recorded.length} of ${cart.length} sarees (${recorded.join(", ")}) — ` +
-                        `they stay on this bill. The rest are still on this sale: once you are back ` +
-                        `online, confirm again and they join the same bill.`
+                      "The bill was saved but couldn't be read back — open it from All Sales."
                     );
                   }
-                  throw err;
-                }
+                  return {
+                    line,
+                    saleRef: sale.saleRef,
+                    amount: lineAmounts[i]!,
+                    billShare: billShares[i]!,
+                    gstShare: tax ? gstShares[i]! : 0,
+                    legs: legShares[i] ?? [],
+                  };
+                });
+                recordedNote.current = billNote;
+                recordedSeller.current = sales[0]?.sellerGstin ?? undefined;
                 // Sold sarees drop out of stock, but the refresh waits until the
                 // bill has gone out on WhatsApp (onSendSettled below, or the
                 // next sale): the stock lists are the heaviest reads the app

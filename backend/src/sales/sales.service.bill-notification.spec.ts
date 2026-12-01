@@ -19,7 +19,9 @@ describe("SalesService — one notification per counter bill", () => {
     sareeId, channel: SalesChannel.RETAIL, customerId: "c1", amount, paymentMethod: "cash", ...extra,
   });
   const notify = (saleRef: string, dto: ReturnType<typeof sale>) =>
-    (service as any).notifySaleRecorded(saleRef, dto, customer) as Promise<void>;
+    (service as any).notifySaleRecorded([{ saleRef, dto }], customer) as Promise<void>;
+  const notifyBill = (sales: { saleRef: string; dto: ReturnType<typeof sale> }[]) =>
+    (service as any).notifySaleRecorded(sales, customer) as Promise<void>;
 
   beforeEach(() => {
     stored = null;
@@ -125,5 +127,20 @@ describe("SalesService — one notification per counter bill", () => {
 
     expect(notifications.notifyRoleGrouped).not.toHaveBeenCalled();
     expect(notifications.notifyRole).toHaveBeenCalledWith("ADMIN", "RETAIL_SALE_RECORDED", expect.objectContaining({ amount: 1500 }));
+  });
+
+  it("builds a whole bill sent at once into one notification, in one write", async () => {
+    await notifyBill([
+      { saleRef: "RETAIL-Chetan-001-001", dto: sale("RAMOJI-L1-B001-008", 1350, { billId: "b1", originalPrice: 1500 }) },
+      { saleRef: "RETAIL-Chetan-001-002", dto: sale("RAMOJI-L1-B001-009", 1500, { billId: "b1", originalPrice: 1500 }) },
+    ]);
+
+    expect(notifications.notifyRoleGrouped).toHaveBeenCalledTimes(1);
+    expect(stored).toMatchObject({
+      billRef: "RETAIL-Chetan-001-001",
+      sareeCount: 2,
+      retailTotal: 3000,
+      total: 2850,
+    });
   });
 });

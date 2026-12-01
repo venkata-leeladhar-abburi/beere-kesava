@@ -1,4 +1,4 @@
-import { apiClient } from "./client";
+import { apiClient, SLOW_REQUEST_TIMEOUT_MS } from "./client";
 import type { BackendActorSummary } from "./batches";
 
 export type SalesChannel = "RETAIL" | "WHOLESALE";
@@ -165,6 +165,18 @@ export interface CreateSalePayload {
   customerGstin?: string;
 }
 
+/** One saree on a whole counter bill — a CreateSalePayload without who and which bill. */
+export type BillLinePayload = Omit<CreateSalePayload, "channel" | "customerId" | "billId">;
+
+/** A whole counter bill, saved in one request: every saree on it or none. */
+export interface CreateBillPayload {
+  /** The till's id for this bill — sending it again returns what was saved. */
+  billId: string;
+  channel: SalesChannel;
+  customerId: string;
+  lines: BillLinePayload[];
+}
+
 export interface CreateReturnPayload {
   sareeId: string;
   reason?: string;
@@ -309,6 +321,19 @@ export const salesApi = {
   /** POST /sales — record a completed retail or wholesale sale */
   create: async (payload: CreateSalePayload) =>
     normalizeSale(await apiClient.post<RawSaleRecord>("/sales", payload)),
+
+  /**
+   * POST /sales/bill — a whole counter bill in one request, recorded
+   * all-or-nothing. Returns every sale on the bill, in the order rung up.
+   * Sending the same billId again returns the sales already saved, so a
+   * retry after a lost answer is safe.
+   */
+  createBill: async (payload: CreateBillPayload) =>
+    (
+      await apiClient.post<RawSaleRecord[]>("/sales/bill", payload, {
+        timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
+      })
+    ).map(normalizeSale),
 
   /**
    * GET /sales — paginated list of sales. Pass `customerId` to pull one

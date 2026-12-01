@@ -4,7 +4,7 @@ import { RequireRoles } from "../auth/decorators/require-roles.decorator";
 import type { AuthenticatedUser } from "../auth/strategies/jwt.strategy";
 import { UserRole } from "../generated/prisma/client";
 import { CreateReturnDto } from "./dto/create-return.dto";
-import { CreateSaleDto } from "./dto/create-sale.dto";
+import { CreateBillDto, CreateSaleDto } from "./dto/create-sale.dto";
 import { ListReturnQueryDto } from "./dto/list-return-query.dto";
 import { ListSaleQueryDto } from "./dto/list-sale-query.dto";
 import { RegisterDispatchedReturnsDto } from "./dto/register-dispatched-returns.dto";
@@ -21,6 +21,15 @@ export class SalesController {
   @Post()
   createSale(@CurrentUser() user: AuthenticatedUser, @Body() dto: CreateSaleDto) {
     return this.salesService.createSale({ ...dto, actorId: user.id });
+  }
+
+  /**
+   * A whole counter bill in one request, recorded all-or-nothing. Sending the
+   * same billId again returns the sales already saved for it.
+   */
+  @Post("bill")
+  createBill(@CurrentUser() user: AuthenticatedUser, @Body() dto: CreateBillDto) {
+    return this.salesService.createBill({ ...dto, actorId: user.id });
   }
 
   @Get()

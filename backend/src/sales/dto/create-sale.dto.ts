@@ -50,21 +50,13 @@ export class SalePaymentLegDto {
   reference?: string;
 }
 
-export class CreateSaleDto {
-  // No auth yet — the acting user's id is supplied explicitly for the action
-  // feed until JWT/OTP auth exists and req.user is available.
-  @IsOptional()
-  @IsUUID()
-  actorId?: string;
-
+/**
+ * What one saree on a sale carries — shared by a single-piece sale
+ * (CreateSaleDto) and every line of a whole counter bill (CreateBillDto).
+ */
+export class SaleLineFields {
   @IsString()
   sareeId!: string;
-
-  @IsEnum(SalesChannel)
-  channel!: SalesChannel;
-
-  @IsUUID()
-  customerId!: string;
 
   @Type(() => Number)
   @IsNumber()
@@ -103,13 +95,6 @@ export class CreateSaleDto {
   @IsString()
   discountNote?: string;
 
-  // Shared by every saree on one counter bill, so the admin feed gets one
-  // notification for the bill instead of one per saree. Omitted by any
-  // caller that sells a single piece.
-  @IsOptional()
-  @IsUUID()
-  billId?: string;
-
   // GST on the counter bill, when the shop chose to charge it. `gstRate` is
   // the bill's rate in percent; `gstAmount` is this saree's share of the
   // bill's GST in rupees and is already INCLUDED in `amount`. Both or neither.
@@ -134,4 +119,57 @@ export class CreateSaleDto {
   @IsString()
   @Matches(GSTIN_PATTERN, { message: "customerGstin must be a valid 15-character GSTIN" })
   customerGstin?: string;
+}
+
+export class CreateSaleDto extends SaleLineFields {
+  // No auth yet — the acting user's id is supplied explicitly for the action
+  // feed until JWT/OTP auth exists and req.user is available.
+  @IsOptional()
+  @IsUUID()
+  actorId?: string;
+
+  @IsEnum(SalesChannel)
+  channel!: SalesChannel;
+
+  @IsUUID()
+  customerId!: string;
+
+  // Shared by every saree on one counter bill, so the admin feed gets one
+  // notification for the bill instead of one per saree. Omitted by any
+  // caller that sells a single piece.
+  @IsOptional()
+  @IsUUID()
+  billId?: string;
+}
+
+/** Most sarees one counter bill can carry in a single request. */
+export const BILL_MAX_LINES = 100;
+
+/**
+ * A whole counter bill, saved in one request and one transaction: every
+ * saree on it is recorded, or none is. The till used to send one request per
+ * saree, so a dropped connection could leave half a bill recorded.
+ */
+export class CreateBillDto {
+  @IsOptional()
+  @IsUUID()
+  actorId?: string;
+
+  // The till's own id for this bill. Sending the same bill again (its answer
+  // was lost on the way back) returns the sales already saved.
+  @IsUUID()
+  billId!: string;
+
+  @IsEnum(SalesChannel)
+  channel!: SalesChannel;
+
+  @IsUUID()
+  customerId!: string;
+
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(BILL_MAX_LINES)
+  @ValidateNested({ each: true })
+  @Type(() => SaleLineFields)
+  lines!: SaleLineFields[];
 }

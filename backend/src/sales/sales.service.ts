@@ -25,7 +25,7 @@ import { PrismaService } from "../prisma/prisma.service";
 import { SareeCodesService } from "../saree-codes/saree-codes.service";
 import { returnedPieceSet } from "../purchases/returned-pieces";
 import { CreateReturnDto } from "./dto/create-return.dto";
-import { CreateSaleDto, SPLIT_PAYMENT_METHOD } from "./dto/create-sale.dto";
+import { CreateBillDto, CreateSaleDto, SPLIT_PAYMENT_METHOD } from "./dto/create-sale.dto";
 import { ListReturnQueryDto } from "./dto/list-return-query.dto";
 import { ListSaleQueryDto } from "./dto/list-sale-query.dto";
 import { RegisterDispatchedReturnsDto } from "./dto/register-dispatched-returns.dto";
@@ -131,6 +131,19 @@ const saleInclude = {
 
 /** The firm retail sales are booked to, looked up once per sale; null when none is active. */
 type RetailFirm = { id: string; gstNumber: string | null } | null;
+
+/** A sale that passed every check, with its writes prepared but not run. */
+interface SaleDraft {
+  /** The sale as it will be recorded, its saree id already resolved. */
+  dto: CreateSaleDto;
+  customer: Prisma.CustomerGetPayload<object>;
+  /** Names the kind of piece in the audit entry: "", "external " or "returned ". */
+  kind: "" | "external " | "returned ";
+  /** What the sale ref is numbered under: "RETAIL" + the customer's segment. */
+  refScope: { prefix: string; segment: string };
+  /** The writes for this sale, to run inside a transaction. */
+  writes: (saleRef: string, date?: Date) => Prisma.PrismaPromise<unknown>[];
+}
 
 const returnInclude = {
   saree: true,
@@ -322,32 +335,159 @@ export class SalesService {
     // A tag printed before its supplier short name / invoice number changed
     // still carries the old code — sell the saree it now belongs to.
     const dto = { ...input, sareeId: await this.sareeCodes.resolve(input.sareeId) };
-    // A counter bill is written one saree at a time, so the till has to be
-    // able to confirm the same bill twice. A POST the server committed can
-    // still lose its answer on the way back — the shop switching Wi-Fi to
-    // mobile data mid-bill does exactly that — and the till then sends the
-    // piece again. Keyed on (billId, sareeId) that resend returns the sale
-    // already written instead of rejecting the piece as "already sold", so a
-    // bill always ends up with every saree on it however many times it is
-    // confirmed, and never with the same saree twice.
-    // The resend check and the saree's own row are independent reads, so
-    // they go to the database together rather than one after the other.
-    const [already, row] = await Promise.all([
+    // A sale the server committed can still lose its answer on the way back —
+    // the shop switching Wi-Fi to mobile data does exactly that — and the till
+    // then sends the piece again. Keyed on (billId, sareeId) that resend
+    // returns the sale already written instead of rejecting the piece as
+    // "already sold". The resend check and the saree's own checks are
+    // independent reads, so they go to the database together; a failed check
+    // only counts when this is not a resend.
+    const [already, drafted] = await Promise.all([
       dto.billId
         ? this.prisma.saleRecord.findFirst({
             where: { billId: dto.billId, sareeId: dto.sareeId },
             select: { saleRef: true },
           })
         : null,
-      this.prisma.batchSareeRow.findUnique({ where: { sareeId: dto.sareeId } }),
+      this.draftSale(dto).then(
+        (draft) => ({ draft }),
+        (error: unknown) => ({ error }),
+      ),
     ]);
     if (already) return this.findOneSale(already.saleRef);
-    // The real production pipeline (BatchSareeRow → QcRecord) never writes a
-    // `Saree` row — that table only exists to satisfy SaleRecord/ReturnRecord's
-    // FK. So availability is decided the same way InventoryService.findAll()
-    // decides it: a clean QC pass, not already dispatched, not already sold,
-    // not flagged for damage review — NOT gated on finishing/InventoryRecord
-    // status, since a saree counts as "in stock" the moment QC passes.
+    if ("error" in drafted) throw drafted.error;
+    const { draft } = drafted;
+
+    const saleRef = await this.idGenerator.nextScoped(draft.refScope.prefix, draft.refScope.segment);
+    await this.prisma.$transaction(draft.writes(saleRef));
+
+    const [, , sale] = await Promise.all([
+      this.auditLog.recordAction(this.saleAudit(draft, saleRef)),
+      this.notifySaleRecorded([{ saleRef, dto: draft.dto }], draft.customer),
+      this.findOneSale(saleRef),
+    ]);
+    return sale;
+  }
+
+  /**
+   * A whole counter bill in one request: every saree is checked first, then
+   * all of them are written in ONE transaction, so a bill is recorded
+   * complete or not at all. The till used to send one request per saree, so
+   * a connection dropping mid-bill left part of it recorded, and each saree
+   * paid its own round trip from the shop.
+   *
+   * Sending the same bill again — its answer was lost on the way back — hands
+   * back the sales already saved, and writes any saree the earlier attempt
+   * didn't have. A saree already on the bill but missing from this request
+   * is refused: the bill printed and charged for it.
+   */
+  async createBill(input: CreateBillDto) {
+    // A retry fired while the first attempt is still running must wait for
+    // it, or both would find the bill empty and write it twice. One server
+    // instance (see render.yaml), so an in-process queue per bill suffices.
+    return this.withBillLock(input.billId, () => this.recordBill(input));
+  }
+
+  private async recordBill(input: CreateBillDto) {
+    const resolved = await this.sareeCodes.resolveMany(input.lines.map((l) => l.sareeId));
+    const repeated = resolved.filter((id, i) => resolved.indexOf(id) !== i);
+    if (repeated.length > 0) {
+      throw new BadRequestException(
+        `Saree ${[...new Set(repeated)].join(", ")} is on this bill more than once — take the extra copy off and confirm again`,
+      );
+    }
+
+    const existing = await this.prisma.saleRecord.findMany({
+      where: { billId: input.billId },
+      select: { sareeId: true },
+    });
+    const onBill = new Set(existing.map((s) => s.sareeId));
+    const requested = new Set(resolved);
+    const dropped = [...onBill].filter((id) => !requested.has(id));
+    if (dropped.length > 0) {
+      throw new BadRequestException(
+        `This bill was already saved with ${dropped.join(", ")}, which is no longer on it. ` +
+          `Open the bill from All Sales instead of confirming it again.`,
+      );
+    }
+
+    const toWrite: CreateSaleDto[] = input.lines
+      .map((line, i) => ({
+        ...line,
+        sareeId: resolved[i],
+        channel: input.channel,
+        customerId: input.customerId,
+        billId: input.billId,
+        actorId: input.actorId,
+      }))
+      .filter((dto) => !onBill.has(dto.sareeId));
+    if (toWrite.length === 0) return this.billSalesInOrder(input.billId);
+
+    // Checked side by side — the first saree that can't be sold stops the
+    // whole bill before anything is written, and its message names it.
+    const drafts = await Promise.all(toWrite.map((dto) => this.draftSale(dto)));
+
+    // Refs in basket order, one at a time, so the bill — numbered after its
+    // first sale — always carries the first saree's ref.
+    const saleRefs: string[] = [];
+    for (const draft of drafts) {
+      saleRefs.push(await this.idGenerator.nextScoped(draft.refScope.prefix, draft.refScope.segment));
+    }
+    // Rows written in one transaction would all get its start time, and the
+    // bill reads its sales back in date order; a millisecond apiece keeps
+    // them in basket order.
+    const start = Date.now();
+    await this.prisma.$transaction(
+      drafts.flatMap((draft, i) => draft.writes(saleRefs[i], new Date(start + i))),
+    );
+
+    await Promise.all([
+      ...drafts.map((draft, i) => this.auditLog.recordAction(this.saleAudit(draft, saleRefs[i]))),
+      this.notifySaleRecorded(
+        drafts.map((draft, i) => ({ saleRef: saleRefs[i], dto: draft.dto })),
+        drafts[0].customer,
+      ),
+    ]);
+    return this.billSalesInOrder(input.billId);
+  }
+
+  /** Every sale on a bill, in the order it was rung up. */
+  private billSalesInOrder(billId: string) {
+    return this.prisma.saleRecord.findMany({
+      where: { billId },
+      include: saleInclude,
+      orderBy: { date: "asc" },
+    });
+  }
+
+  private readonly billLocks = new Map<string, Promise<unknown>>();
+
+  /** Runs `work` once any earlier work for the same bill has finished. */
+  private async withBillLock<T>(billId: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.billLocks.get(billId) ?? Promise.resolve();
+    const run = previous.catch(() => undefined).then(work);
+    this.billLocks.set(billId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.billLocks.get(billId) === run) this.billLocks.delete(billId);
+    }
+  }
+
+  /**
+   * Checks that one saree can be sold on these terms and prepares its writes,
+   * without writing anything. createSale and createBill both build on it, so
+   * a saree is held to the same rules whether it is sold alone or on a bill.
+   *
+   * The real production pipeline (BatchSareeRow → QcRecord) never writes a
+   * `Saree` row — that table only exists to satisfy SaleRecord/ReturnRecord's
+   * FK. So availability is decided the same way InventoryService.findAll()
+   * decides it: a clean QC pass, not already dispatched, not already sold,
+   * not flagged for damage review — NOT gated on finishing/InventoryRecord
+   * status, since a saree counts as "in stock" the moment QC passes.
+   */
+  private async draftSale(dto: CreateSaleDto): Promise<SaleDraft> {
+    const row = await this.prisma.batchSareeRow.findUnique({ where: { sareeId: dto.sareeId } });
     if (!row) {
       // A wholesale return was never woven here, so it has no BatchSareeRow at
       // all — it exists only as a hand-registered Saree. Once it has been sent
@@ -360,12 +500,12 @@ export class SalesService {
       // accepted these pieces; selling them used to fail as "not found".
       if (!registered || registered.origin === SareeOrigin.EXTERNAL) {
         const external = await this.findExternalPiece(dto.sareeId);
-        if (external) return this.sellExternalPiece(dto, external);
+        if (external) return this.draftExternalPiece(dto, external);
       }
       if (!registered) {
         throw new NotFoundException(`Saree ${dto.sareeId} not found`);
       }
-      return this.sellRegisteredSaree(dto, registered);
+      return this.draftRegisteredSaree(dto, registered);
     }
     if (!row.qcPassed) {
       throw new BadRequestException(`Saree ${dto.sareeId} has not passed QC yet`);
@@ -396,49 +536,12 @@ export class SalesService {
         `Saree ${dto.sareeId} has already been dispatched to a wholesale customer`,
       );
     }
-    if (alreadySold) {
-      // A piece we sold, took back and put on the shelf again is sellable a
-      // second time — the bar is only a sale that nothing has undone since.
-      const latestReturn = await this.prisma.returnRecord.findFirst({
-        where: { sareeId: dto.sareeId },
-        orderBy: { createdAt: "desc" },
-      });
-      const backOnShelf =
-        latestReturn?.restocked === true && latestReturn.createdAt > alreadySold.date;
-      if (!backOnShelf) {
-        throw new BadRequestException(`Saree ${dto.sareeId} has already been sold`);
-      }
-    }
+    if (alreadySold) await this.requireBackOnShelf(dto.sareeId, alreadySold.date);
     if (inventory?.status === "DAMAGED_REVIEW_NEEDED") {
       throw new BadRequestException(`Saree ${dto.sareeId} is flagged for damage review`);
     }
-    if (!customer) {
-      throw new NotFoundException(`Customer ${dto.customerId} not found`);
-    }
-    const expectedType = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
-    if (customer.type !== expectedType) {
-      throw new BadRequestException(
-        `${dto.channel === SalesChannel.WHOLESALE ? "Wholesale" : "Retail"} sales require a ${expectedType.toLowerCase()} customer (${customer.name} is ${customer.type.toLowerCase()})`,
-      );
-    }
-
-    // "RETAIL-<Customer>-NNN", scoped per customer; wholesale sales mirror the
-    // same shape ("WHOLESALE-<Customer>-NNN") since no separate format was
-    // ever specified for that channel.
-    const salePrefix = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
-    const saleSegment =
-      dto.channel === SalesChannel.WHOLESALE
-        ? (customer.code ?? businessSegment(customer.name, "Customer"))
-        : (customer.code ?? nameSegment(customer.name, "Customer"));
-    // Validated before a sale ref is spent on a bill that would be rejected.
-    const gst = this.gstFields(dto, firm);
-    const payment = this.paymentFields(dto);
-    const saleRef = await this.idGenerator.nextScoped(salePrefix, saleSegment);
     const sareeStatus = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
-    const firmLink = this.retailFirmLink(firm);
-    const billing = this.billingFields(dto);
-
-    await this.prisma.$transaction([
+    return this.finishDraft(dto, customer, firm, "", (saleRow) => [
       // Upsert rather than update: this is the first time this sareeId ever
       // touches the `Saree` table, so the row doesn't exist yet.
       this.prisma.saree.upsert({
@@ -456,21 +559,7 @@ export class SalesService {
         },
         update: { status: sareeStatus },
       }),
-      this.prisma.saleRecord.create({
-        data: {
-          saleRef,
-          sareeId: dto.sareeId,
-          channel: dto.channel,
-          customerId: dto.customerId,
-          amount: dto.amount,
-          ...payment,
-          soldById: dto.actorId,
-          billId: dto.billId,
-          ...gst,
-          ...billing,
-          ...firmLink,
-        },
-      }),
+      saleRow,
       // Pulls the saree out of the shop-stock browse list
       // (InventoryService.findAll excludes it via the SaleRecord check above
       // regardless, but this keeps InventoryRecord.status accurate for
@@ -487,16 +576,95 @@ export class SalesService {
         update: { status: "SOLD" },
       }),
     ]);
+  }
 
-    return this.afterSaleRecorded(saleRef, dto, customer, {
+  /**
+   * A piece we sold, took back and put on the shelf again is sellable a
+   * second time — the bar is only a sale that nothing has undone since.
+   */
+  private async requireBackOnShelf(sareeId: string, soldAt: Date) {
+    const latestReturn = await this.prisma.returnRecord.findFirst({
+      where: { sareeId },
+      orderBy: { createdAt: "desc" },
+    });
+    const backOnShelf = latestReturn?.restocked === true && latestReturn.createdAt > soldAt;
+    if (!backOnShelf) {
+      throw new BadRequestException(`Saree ${sareeId} has already been sold`);
+    }
+  }
+
+  /**
+   * The checks every sale shares once the saree itself has passed: the
+   * customer, the GST and the payment. Validated before a sale ref is spent
+   * on a sale that would be rejected.
+   */
+  private finishDraft(
+    dto: CreateSaleDto,
+    customer: Prisma.CustomerGetPayload<object> | null,
+    firm: RetailFirm,
+    kind: SaleDraft["kind"],
+    sareeWrites: (saleRow: Prisma.PrismaPromise<unknown>) => Prisma.PrismaPromise<unknown>[],
+  ): SaleDraft {
+    if (!customer) {
+      throw new NotFoundException(`Customer ${dto.customerId} not found`);
+    }
+    const expectedType = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
+    if (customer.type !== expectedType) {
+      throw new BadRequestException(
+        `${dto.channel === SalesChannel.WHOLESALE ? "Wholesale" : "Retail"} sales require a ${expectedType.toLowerCase()} customer (${customer.name} is ${customer.type.toLowerCase()})`,
+      );
+    }
+    const gst = this.gstFields(dto, firm);
+    const payment = this.paymentFields(dto);
+    const firmLink = this.retailFirmLink(firm);
+    const billing = this.billingFields(dto);
+    return {
+      dto,
+      customer,
+      kind,
+      // "RETAIL-<Customer>-NNN", scoped per customer; wholesale sales mirror
+      // the same shape ("WHOLESALE-<Customer>-NNN") since no separate format
+      // was ever specified for that channel.
+      refScope: {
+        prefix: dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL",
+        segment:
+          dto.channel === SalesChannel.WHOLESALE
+            ? (customer.code ?? businessSegment(customer.name, "Customer"))
+            : (customer.code ?? nameSegment(customer.name, "Customer")),
+      },
+      writes: (saleRef, date) =>
+        sareeWrites(
+          this.prisma.saleRecord.create({
+            data: {
+              saleRef,
+              ...(date ? { date } : {}),
+              sareeId: dto.sareeId,
+              channel: dto.channel,
+              customerId: dto.customerId,
+              amount: dto.amount,
+              ...payment,
+              soldById: dto.actorId,
+              billId: dto.billId,
+              ...gst,
+              ...billing,
+              ...firmLink,
+            },
+          }),
+        ),
+    };
+  }
+
+  private saleAudit(draft: SaleDraft, saleRef: string) {
+    const { dto } = draft;
+    return {
       actorId: dto.actorId,
       module: "SALES",
-      action: `Recorded sale ${saleRef} of saree ${dto.sareeId} (${dto.channel})`,
+      action: `Recorded sale ${saleRef} of ${draft.kind}saree ${dto.sareeId} (${dto.channel})`,
       entityType: "SaleRecord",
       entityId: saleRef,
       recordLabel: saleRef,
       newValue: String(dto.amount),
-    });
+    };
   }
 
   /**
@@ -524,16 +692,16 @@ export class SalesService {
   }
 
   /**
-   * Sells an external-purchase piece. Gates mirror the scan: the piece must
-   * not have gone back to the supplier, and must not be sold already (unless
-   * it was returned and restocked since). The Saree row is written here on
-   * the first sale so SaleRecord's foreign key and every "sold" check that
-   * reads Saree/InventoryRecord see it — no manual inventory step needed.
+   * An external-purchase piece. Gates mirror the scan: the piece must not
+   * have gone back to the supplier, and must not be sold already (unless it
+   * was returned and restocked since). The Saree row is written on the first
+   * sale so SaleRecord's foreign key and every "sold" check that reads
+   * Saree/InventoryRecord see it — no manual inventory step needed.
    */
-  private async sellExternalPiece(
+  private async draftExternalPiece(
     dto: CreateSaleDto,
     piece: NonNullable<Awaited<ReturnType<SalesService["findExternalPiece"]>>>,
-  ) {
+  ): Promise<SaleDraft> {
     if (
       returnedPieceSet(piece.quantity, piece.returnedQuantity, piece.returnedPieceNos).has(
         piece.pieceNo,
@@ -549,42 +717,11 @@ export class SalesService {
       this.prisma.customer.findUnique({ where: { id: dto.customerId } }),
       this.retailFirm(dto.channel),
     ]);
-    if (alreadySold) {
-      const latestReturn = await this.prisma.returnRecord.findFirst({
-        where: { sareeId: dto.sareeId },
-        orderBy: { createdAt: "desc" },
-      });
-      const backOnShelf =
-        latestReturn?.restocked === true && latestReturn.createdAt > alreadySold.date;
-      if (!backOnShelf) {
-        throw new BadRequestException(`Saree ${dto.sareeId} has already been sold`);
-      }
-    }
+    if (alreadySold) await this.requireBackOnShelf(dto.sareeId, alreadySold.date);
 
-    if (!customer) {
-      throw new NotFoundException(`Customer ${dto.customerId} not found`);
-    }
-    const expectedType = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
-    if (customer.type !== expectedType) {
-      throw new BadRequestException(
-        `${dto.channel === SalesChannel.WHOLESALE ? "Wholesale" : "Retail"} sales require a ${expectedType.toLowerCase()} customer (${customer.name} is ${customer.type.toLowerCase()})`,
-      );
-    }
-
-    const gst = this.gstFields(dto, firm);
-    const payment = this.paymentFields(dto);
-    const salePrefix = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
-    const saleSegment =
-      dto.channel === SalesChannel.WHOLESALE
-        ? (customer.code ?? businessSegment(customer.name, "Customer"))
-        : (customer.code ?? nameSegment(customer.name, "Customer"));
-    const saleRef = await this.idGenerator.nextScoped(salePrefix, saleSegment);
     const sareeStatus = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
-    const firmLink = this.retailFirmLink(firm);
-    const billing = this.billingFields(dto);
     const weightG = piece.weight ? Number(piece.weight.replace(/g$/i, "")) || null : null;
-
-    await this.prisma.$transaction([
+    return this.finishDraft(dto, customer, firm, "external ", (saleRow) => [
       this.prisma.saree.upsert({
         where: { id: dto.sareeId },
         create: {
@@ -597,47 +734,26 @@ export class SalesService {
         },
         update: { status: sareeStatus },
       }),
-      this.prisma.saleRecord.create({
-        data: {
-          saleRef,
-          sareeId: dto.sareeId,
-          channel: dto.channel,
-          customerId: dto.customerId,
-          amount: dto.amount,
-          ...payment,
-          soldById: dto.actorId,
-          billId: dto.billId,
-          ...gst,
-          ...billing,
-          ...firmLink,
-        },
-      }),
+      saleRow,
       this.prisma.inventoryRecord.upsert({
         where: { sareeId: dto.sareeId },
         create: { sareeId: dto.sareeId, status: "SOLD", rawType: "READY_SAREE" },
         update: { status: "SOLD" },
       }),
     ]);
-
-    return this.afterSaleRecorded(saleRef, dto, customer, {
-      actorId: dto.actorId,
-      module: "SALES",
-      action: `Recorded sale ${saleRef} of external saree ${dto.sareeId} (${dto.channel})`,
-      entityType: "SaleRecord",
-      entityId: saleRef,
-      recordLabel: saleRef,
-      newValue: String(dto.amount),
-    });
   }
 
   /**
-   * Sells a piece that entered stock as a wholesale return: it has a `Saree`
-   * row and nothing else — no batch, no QC record, no dispatch — so the woven
-   * pipeline's checks in createSale cannot apply to it. The one gate that does
-   * apply is the same one the shop sees: it must have been sent to inventory,
-   * which is exactly what UNSOLD means for a registered return.
+   * A piece that entered stock as a wholesale return: it has a `Saree` row
+   * and nothing else — no batch, no QC record, no dispatch — so the woven
+   * pipeline's checks cannot apply to it. The one gate that does apply is the
+   * same one the shop sees: it must have been sent to inventory, which is
+   * exactly what UNSOLD means for a registered return.
    */
-  private async sellRegisteredSaree(dto: CreateSaleDto, saree: Prisma.SareeGetPayload<object>) {
+  private async draftRegisteredSaree(
+    dto: CreateSaleDto,
+    saree: Prisma.SareeGetPayload<object>,
+  ): Promise<SaleDraft> {
     if (saree.status !== SareeStatus.UNSOLD) {
       throw new BadRequestException(
         saree.status === SareeStatus.RETURNED
@@ -645,174 +761,113 @@ export class SalesService {
           : `Saree ${dto.sareeId} has already been sold`,
       );
     }
-
     const [customer, firm] = await Promise.all([
       this.prisma.customer.findUnique({ where: { id: dto.customerId } }),
       this.retailFirm(dto.channel),
     ]);
-    if (!customer) {
-      throw new NotFoundException(`Customer ${dto.customerId} not found`);
-    }
-    const expectedType = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
-    if (customer.type !== expectedType) {
-      throw new BadRequestException(
-        `${dto.channel === SalesChannel.WHOLESALE ? "Wholesale" : "Retail"} sales require a ${expectedType.toLowerCase()} customer (${customer.name} is ${customer.type.toLowerCase()})`,
-      );
-    }
-
-    const salePrefix = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
-    const saleSegment =
-      dto.channel === SalesChannel.WHOLESALE
-        ? (customer.code ?? businessSegment(customer.name, "Customer"))
-        : (customer.code ?? nameSegment(customer.name, "Customer"));
-    // Validated before a sale ref is spent on a bill that would be rejected.
-    const gst = this.gstFields(dto, firm);
-    const payment = this.paymentFields(dto);
-    const saleRef = await this.idGenerator.nextScoped(salePrefix, saleSegment);
     const sareeStatus = dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL";
-    const firmLink = this.retailFirmLink(firm);
-    const billing = this.billingFields(dto);
-
-    await this.prisma.$transaction([
+    return this.finishDraft(dto, customer, firm, "returned ", (saleRow) => [
       this.prisma.saree.update({ where: { id: dto.sareeId }, data: { status: sareeStatus } }),
-      this.prisma.saleRecord.create({
-        data: {
-          saleRef,
-          sareeId: dto.sareeId,
-          channel: dto.channel,
-          customerId: dto.customerId,
-          amount: dto.amount,
-          ...payment,
-          soldById: dto.actorId,
-          billId: dto.billId,
-          ...gst,
-          ...billing,
-          ...firmLink,
-        },
-      }),
+      saleRow,
       this.prisma.inventoryRecord.upsert({
         where: { sareeId: dto.sareeId },
         create: { sareeId: dto.sareeId, status: "SOLD", rawType: "RETURN" },
         update: { status: "SOLD" },
       }),
     ]);
-
-    return this.afterSaleRecorded(saleRef, dto, customer, {
-      actorId: dto.actorId,
-      module: "SALES",
-      action: `Recorded sale ${saleRef} of returned saree ${dto.sareeId} (${dto.channel})`,
-      entityType: "SaleRecord",
-      entityId: saleRef,
-      recordLabel: saleRef,
-      newValue: String(dto.amount),
-    });
   }
 
   /**
-   * Everything that follows a committed sale: its audit entry, its line on
-   * the admin feed, and the sale read back for the till. None of the three
-   * needs another's result, so they run side by side — one after the other,
-   * each a trip to a database a region away, they were most of the time the
-   * counter spent waiting on every saree of a bill. The feed entry is still
-   * finished before this answers, so the next saree's request can never race
-   * it on the bill's shared notification.
-   */
-  private async afterSaleRecorded(
-    saleRef: string,
-    dto: CreateSaleDto,
-    customer: { name: string; phone: string | null },
-    audit: Parameters<AuditLogService["recordAction"]>[0],
-  ) {
-    const [, , sale] = await Promise.all([
-      this.auditLog.recordAction(audit),
-      this.notifySaleRecorded(saleRef, dto, customer),
-      this.findOneSale(saleRef),
-    ]);
-    return sale;
-  }
-
-  /**
-   * Admin/superadmin feed entry for one sold saree, filed under Retail Sales
-   * or Wholesale Sales by channel. Carries what the admin copy of the bill
+   * Admin/superadmin feed entry for sold sarees, filed under Retail Sales or
+   * Wholesale Sales by channel. Carries what the admin copy of the bill
    * prints — saree type, source (weaver / factory loom / supplier), rate,
    * discount, final amount, payment and who rang it up — so the feed can be
-   * read without opening the bill.
+   * read without opening the bill. A whole bill arrives here at once and
+   * becomes, or joins, that bill's one notification.
    */
   private async notifySaleRecorded(
-    saleRef: string,
-    dto: CreateSaleDto,
+    sales: { saleRef: string; dto: CreateSaleDto }[],
     customer: { name: string; phone: string | null },
   ) {
     // Best-effort: the sale is already committed, so a failure building the
     // feed entry must not report a recorded sale as failed to the counter.
     try {
-      await this.sendSaleNotification(saleRef, dto, customer);
+      await this.sendSaleNotification(sales, customer);
     } catch (err) {
-      this.logger.warn(`Sale ${saleRef} saved but its notification failed: ${String(err)}`);
+      const refs = sales.map((s) => s.saleRef).join(", ");
+      this.logger.warn(`Sale ${refs} saved but its notification failed: ${String(err)}`);
     }
   }
 
   private async sendSaleNotification(
-    saleRef: string,
-    dto: CreateSaleDto,
+    sales: { saleRef: string; dto: CreateSaleDto }[],
     customer: { name: string; phone: string | null },
   ) {
+    const last = sales[sales.length - 1].dto;
     const [details, soldBy] = await Promise.all([
-      loadSareeDetails(this.prisma, [dto.sareeId]).then((m) => m.get(dto.sareeId)),
-      dto.actorId
+      loadSareeDetails(
+        this.prisma,
+        sales.map((s) => s.dto.sareeId),
+      ),
+      last.actorId
         ? this.prisma.user.findUnique({
-            where: { id: dto.actorId },
+            where: { id: last.actorId },
             select: { firstName: true, lastName: true },
           })
         : null,
     ]);
-    const amount = Number(dto.amount);
-    const gstAmount = Number(dto.gstAmount ?? 0);
-    const payment = this.paymentFields(dto);
-    const legs: PaymentLeg[] | null = payment.payments
-      ? payment.payments.create.map((l) => ({
-          method: l.method,
-          amount: Number(l.amount),
-          reference: l.reference,
-        }))
-      : null;
-    // The discount is what came off the retail rate, so it is measured
-    // against the price before GST was added on top.
-    const taxable = amount - gstAmount;
-    const rate = dto.originalPrice ?? details?.retailPrice ?? taxable;
-    const line: BillLine = {
-      saleRef,
-      sareeId: dto.sareeId,
-      sareeType: details?.sareeType ?? null,
-      source: details?.source ?? null,
-      rate,
-      discount: Math.max(0, rate - taxable),
-      discountNote: dto.discountNote ?? null,
-      amount,
-      gstAmount,
-      payments: legs,
-    };
+    const newLines: BillLine[] = sales.map(({ saleRef, dto }) => {
+      const detail = details.get(dto.sareeId);
+      const amount = Number(dto.amount);
+      const gstAmount = Number(dto.gstAmount ?? 0);
+      const payment = this.paymentFields(dto);
+      const legs: PaymentLeg[] | null = payment.payments
+        ? payment.payments.create.map((l) => ({
+            method: l.method,
+            amount: Number(l.amount),
+            reference: l.reference,
+          }))
+        : null;
+      // The discount is what came off the retail rate, so it is measured
+      // against the price before GST was added on top.
+      const taxable = amount - gstAmount;
+      const rate = dto.originalPrice ?? detail?.retailPrice ?? taxable;
+      return {
+        saleRef,
+        sareeId: dto.sareeId,
+        sareeType: detail?.sareeType ?? null,
+        source: detail?.source ?? null,
+        rate,
+        discount: Math.max(0, rate - taxable),
+        discountNote: dto.discountNote ?? null,
+        amount,
+        gstAmount,
+        payments: legs,
+      };
+    });
+    const lastPayment = this.paymentFields(last);
     const header = {
-      channel: dto.channel,
+      channel: last.channel,
       customerName: customer.name,
       customerPhone: customer.phone,
-      paymentMethod: payment.paymentMethod ?? null,
-      paymentRef: payment.paymentRef ?? null,
+      paymentMethod: lastPayment.paymentMethod ?? null,
+      paymentRef: lastPayment.paymentRef ?? null,
       soldByName: soldBy ? `${soldBy.firstName} ${soldBy.lastName}`.trim() : null,
-      gstRate: dto.gstRate ?? null,
-      customerGstin: dto.customerGstin ?? null,
+      gstRate: last.gstRate ?? null,
+      customerGstin: last.customerGstin ?? null,
     };
 
-    // A counter bill is one event however many sarees are on it: every line
-    // after the first joins the notification the first one created.
-    if (dto.billId && dto.channel === SalesChannel.RETAIL) {
+    // A counter bill is one event however many sarees are on it: its lines
+    // join the bill's one notification, created by whichever arrives first.
+    if (last.billId && last.channel === SalesChannel.RETAIL) {
+      const newRefs = new Set(newLines.map((l) => l.saleRef));
       await this.notifications.notifyRoleGrouped(
         UserRole.ADMIN,
         "RETAIL_BILL_RECORDED",
-        dto.billId,
+        last.billId,
         (prev) => {
           const earlier = Array.isArray(prev?.lines) ? (prev.lines as BillLine[]) : [];
-          const lines = [...earlier.filter((l) => l.saleRef !== saleRef), line];
+          const lines = [...earlier.filter((l) => !newRefs.has(l.saleRef)), ...newLines];
           const retailTotal = lines.reduce((sum, l) => sum + l.rate, 0);
           // Summed in paise: with GST the amounts carry paise, and float
           // addition would leave the feed showing ₹1,350.0000000001.
@@ -841,11 +896,13 @@ export class SalesService {
       return;
     }
 
-    await this.notifications.notifyRole(
-      UserRole.ADMIN,
-      dto.channel === SalesChannel.WHOLESALE ? "WHOLESALE_SALE_RECORDED" : "RETAIL_SALE_RECORDED",
-      { ...header, ...line },
-    );
+    for (const line of newLines) {
+      await this.notifications.notifyRole(
+        UserRole.ADMIN,
+        last.channel === SalesChannel.WHOLESALE ? "WHOLESALE_SALE_RECORDED" : "RETAIL_SALE_RECORDED",
+        { ...header, ...line },
+      );
+    }
   }
 
   async findAllSales(
