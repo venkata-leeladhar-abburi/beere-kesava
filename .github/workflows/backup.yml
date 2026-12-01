@@ -1,27 +1,29 @@
 name: Nightly database backup
 
 # Every night at 03:00 IST: an encrypted pg_dump of the live database's
-# "public" schema goes to Cloudflare R2 (backups/db/, last 30 days kept), and
-# the backup just made is then restored into a throwaway Postgres to prove it
-# restores. A run fails, and GitHub emails you, if any of that does not work.
+# "public" schema is uploaded to every storage that has its secrets set —
+# Cloudflare R2, Backblaze B2, or both (backups/db/, last 30 days kept in
+# each) — and is then restored into a throwaway Postgres to prove it
+# restores. A run fails, and GitHub emails you, if any of that does not work,
+# or if no storage is set up at all: a backup kept nowhere is not a backup.
 #
 # Setup (Settings > Secrets and variables > Actions > Secrets):
 #   BACKUP_DATABASE_URL   Supabase session-mode URL (port 5432), i.e. DIRECT_URL
 #   BACKUP_PASSPHRASE     long random string. Store a copy somewhere outside
 #                         GitHub (a password manager): without it no backup can
 #                         ever be decrypted, including by you.
-#   R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BACKUP_BUCKET
-#                         a bucket for backups only, with no public access
 # Skipped while BACKUP_DATABASE_URL is missing.
 #
-# Second copy, off Cloudflare (optional): the same encrypted file also goes to
-# a Backblaze B2 bucket, so one locked or compromised Cloudflare account can't
-# take the uploads and every backup with it. Add all four to switch it on:
+# Storage — set up at least one; both is best, so losing one provider's
+# account doesn't lose every backup:
+#   Cloudflare R2: R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY,
+#                  R2_BACKUP_BUCKET (a bucket for backups only, no public access)
+#   Backblaze B2:
 #   B2_KEY_ID, B2_APPLICATION_KEY   an application key limited to that bucket
 #   B2_BUCKET                       a private bucket for backups only
 #   B2_ENDPOINT                     the bucket's S3 endpoint, with https://,
 #                                   e.g. https://s3.us-east-005.backblazeb2.com
-# Skipped while B2_BUCKET is missing. 30 days kept there too.
+# Each storage is skipped while its bucket secret is missing.
 # Restoring by hand: docs/DEPLOY_RUNBOOK.md, "Restoring a backup".
 on:
   schedule:
@@ -38,6 +40,7 @@ jobs:
     timeout-minutes: 30
     env:
       HAS_DB: ${{ secrets.BACKUP_DATABASE_URL != '' }}
+      HAS_R2: ${{ secrets.R2_BACKUP_BUCKET != '' }}
       HAS_B2: ${{ secrets.B2_BUCKET != '' }}
       BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
       AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -50,6 +53,12 @@ jobs:
       BUCKET: ${{ secrets.R2_BACKUP_BUCKET }}
       PREFIX: backups/db
     steps:
+      - name: Check a storage is set up
+        if: env.HAS_DB == 'true' && env.HAS_R2 != 'true' && env.HAS_B2 != 'true'
+        run: |
+          echo "::error::No backup storage is set up. Add the R2_* or B2_* secrets (see the top of backup.yml)."
+          exit 1
+
       - uses: actions/checkout@v4
         if: env.HAS_DB == 'true'
 
@@ -69,11 +78,13 @@ jobs:
           ls -la out
 
       - name: Upload to R2
-        if: env.HAS_DB == 'true'
+        if: env.HAS_DB == 'true' && env.HAS_R2 == 'true'
         run: aws s3 cp "out/${{ steps.dump.outputs.name }}" "s3://$BUCKET/$PREFIX/" --endpoint-url "$R2_ENDPOINT" --only-show-errors
 
-      - name: Copy to Backblaze B2
-        if: env.HAS_DB == 'true' && env.HAS_B2 == 'true'
+      - name: Upload to Backblaze B2
+        # Runs even if the R2 upload failed: one storage down must not leave
+        # the night without any copy.
+        if: always() && env.HAS_DB == 'true' && env.HAS_B2 == 'true' && steps.dump.outcome == 'success'
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_APPLICATION_KEY }}
@@ -93,7 +104,8 @@ jobs:
               done || true
 
       - name: Prove it restores
-        if: env.HAS_DB == 'true'
+        # Checks the file made tonight, whatever happened to the uploads.
+        if: always() && env.HAS_DB == 'true' && steps.dump.outcome == 'success'
         run: |
           docker network create restore-check
           docker run -d --name scratch --network restore-check -e POSTGRES_PASSWORD=postgres postgres:17
@@ -108,8 +120,8 @@ jobs:
             exit 1
           fi
 
-      - name: Drop backups older than 30 days
-        if: env.HAS_DB == 'true'
+      - name: Drop R2 backups older than 30 days
+        if: env.HAS_DB == 'true' && env.HAS_R2 == 'true'
         run: |
           cutoff=$(date -u -d '30 days ago' +%Y-%m-%dT%H:%M:%S)
           aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "$PREFIX/" --endpoint-url "$R2_ENDPOINT" \

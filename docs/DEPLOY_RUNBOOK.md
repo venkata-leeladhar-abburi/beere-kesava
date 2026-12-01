@@ -21,9 +21,9 @@ means last night's backup restores. Its secrets are listed at the top of the
 workflow. Keep a copy of `BACKUP_PASSPHRASE` outside GitHub: without it no
 backup can be decrypted.
 
-When the `B2_*` secrets are set, the same encrypted file is also copied to a
-Backblaze B2 bucket (also 30 days kept), so the backups survive losing the
-Cloudflare account. Restoring from B2 works the same way: download the file
+The file goes to every storage whose secrets are set: R2 (`R2_*`), Backblaze
+B2 (`B2_*`), or both, 30 days kept in each. With neither set the run fails.
+Both is best: the backups then survive losing either provider's account. Restoring from B2 works the same way: download the file
 from the bucket's `backups/db/` folder in the Backblaze web console.
 
 ## Restoring a backup
