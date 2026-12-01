@@ -86,6 +86,9 @@ export class WhatsAppController {
     // checked against the sales before anything is sent — a bill that says
     // something the records don't must never reach a customer.
     @Body("billTotal") billTotal?: string,
+    // Set only when staff chose to send again a bill whose last attempt timed
+    // out at AiSensy and so may already be on the customer's phone.
+    @Body("resendUnconfirmed") resendUnconfirmed?: string,
   ) {
     const file = files?.file?.[0];
     const adminFile = files?.adminFile?.[0];
@@ -114,6 +117,7 @@ export class WhatsAppController {
       user.id,
       adminFile,
       declaredTotal,
+      { resendUnconfirmed: resendUnconfirmed === "true" },
     );
   }
 }

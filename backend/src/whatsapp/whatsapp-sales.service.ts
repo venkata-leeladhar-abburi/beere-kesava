@@ -1,12 +1,43 @@
 import { BadRequestException, Injectable, Logger, NotFoundException } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
-import { UserRole, WhatsAppMessage, WhatsAppMessageKind } from "../generated/prisma/client";
+import {
+  UserRole,
+  WhatsAppMessage,
+  WhatsAppMessageKind,
+  WhatsAppMessageStatus,
+} from "../generated/prisma/client";
 import { StorageService } from "../common/storage/storage.service";
 import { PrismaService } from "../prisma/prisma.service";
-import { WhatsAppService } from "./whatsapp.service";
+import { UNCONFIRMED_SEND, WhatsAppService } from "./whatsapp.service";
 
 /** Fills {{1}} of bk_admin_sale_alert_ when SHOP_OUTLET_NAME is unset. */
 const DEFAULT_OUTLET_NAME = "Main Showroom";
+
+const CUSTOMER_CAMPAIGN = "bk_retail_bill_";
+const ADMIN_CAMPAIGN = "bk_admin_sale_alert_";
+
+export interface SendSaleBillResult {
+  billRef: string;
+  /** The uploaded customer copy; null when nothing new was uploaded. */
+  mediaUrl: string | null;
+  /** The customer's copy — this send's, or the earlier one that already went.
+   *  null when the customer has no phone number on file. */
+  customer: WhatsAppMessage | null;
+  /** How many admin alerts this request queued (0 when they already went). */
+  adminAlerts: number;
+  /** Nothing new was sent: this bill had already gone out. */
+  alreadySent: boolean;
+  /** The customer's copy timed out at AiSensy and may or may not have arrived.
+   *  It is not resent unless the till asks with `resendUnconfirmed`. */
+  unconfirmed: boolean;
+}
+
+function isUnconfirmed(message: WhatsAppMessage | null): boolean {
+  return (
+    message?.status === WhatsAppMessageStatus.FAILED &&
+    (message.errorMessage ?? "").startsWith(UNCONFIRMED_SEND)
+  );
+}
 
 /**
  * "Send to Customer on WhatsApp" on the sale success screen.
@@ -52,6 +83,16 @@ function billPaymentText(
 export class WhatsAppSalesService {
   private readonly logger = new Logger(WhatsAppSalesService.name);
 
+  /**
+   * Bills being sent right now, by billRef. A second request for the same
+   * bill — a double tap, the automatic send racing the button, a retry after
+   * the browser gave up waiting — waits for the first and gets its answer
+   * instead of sending the bill again. The backend runs as one instance.
+   */
+  private readonly inFlight = new Map<string, Promise<SendSaleBillResult>>();
+  /** Bills whose admin alerts are still going out after the response. */
+  private readonly adminAlertsRunning = new Set<string>();
+
   constructor(
     private readonly config: ConfigService,
     private readonly prisma: PrismaService,
@@ -93,7 +134,8 @@ export class WhatsAppSalesService {
     sentById?: string,
     adminFile?: Express.Multer.File,
     declaredTotal?: number,
-  ) {
+    options: { resendUnconfirmed?: boolean } = {},
+  ): Promise<SendSaleBillResult> {
     if (saleRefs.length === 0) {
       throw new BadRequestException("At least one saleRef is required");
     }
@@ -132,11 +174,9 @@ export class WhatsAppSalesService {
       throw new BadRequestException("All sales on one bill must belong to the same customer");
     }
 
-    const first = sales[0];
-    const customer = first.customer;
     // The basket's own reference. A multi-saree bill has several, and the
     // first is the one the bill PDF is named after.
-    const billRef = first.saleRef;
+    const billRef = sales[0].saleRef;
     const total = sales.reduce((sum, s) => sum + Number(s.amount), 0);
     // The PDF is drawn by the till and the server cannot read inside it, so
     // the till declares the total it printed and it is checked here. A PDF
@@ -148,6 +188,97 @@ export class WhatsAppSalesService {
           `₹${total.toFixed(2)} — it was not sent. Open the bill on All Sales and send that copy.`,
       );
     }
+    // Same tick as the lookup, so two requests can't both find it empty.
+    const running = this.inFlight.get(billRef);
+    if (running) {
+      this.logger.log(`Bill ${billRef}: already being sent, waiting for that send`);
+      const result = await running;
+      return {
+        ...result,
+        adminAlerts: 0,
+        alreadySent: result.customer?.status !== WhatsAppMessageStatus.FAILED,
+      };
+    }
+    const send = this.deliverBill({
+      sales,
+      billRef,
+      total,
+      file,
+      adminFile,
+      sentById,
+      resendUnconfirmed: options.resendUnconfirmed === true,
+    }).finally(() => this.inFlight.delete(billRef));
+    this.inFlight.set(billRef, send);
+    return send;
+  }
+
+  /**
+   * What has already gone out for this bill. AiSensy has no way to recall a
+   * message or to recognise a repeat, so this log is the only thing standing
+   * between a retry and a customer receiving the same bill twice.
+   */
+  private async priorSends(billRef: string) {
+    const rows = await this.prisma.whatsAppMessage.findMany({
+      where: {
+        kind: WhatsAppMessageKind.RETAIL_BILL,
+        relatedType: "SaleRecord",
+        relatedId: billRef,
+        campaignName: { in: [CUSTOMER_CAMPAIGN, ADMIN_CAMPAIGN] },
+      },
+      orderBy: { createdAt: "desc" },
+    });
+    const customerRows = rows.filter((r) => r.campaignName === CUSTOMER_CAMPAIGN);
+    return {
+      // One that went (or may have) wins over a later outright failure.
+      customer:
+        customerRows.find((r) => r.status !== WhatsAppMessageStatus.FAILED) ??
+        customerRows.find((r) => isUnconfirmed(r)) ??
+        customerRows[0] ??
+        null,
+      adminsAlerted:
+        this.adminAlertsRunning.has(billRef) || rows.some((r) => r.campaignName === ADMIN_CAMPAIGN),
+    };
+  }
+
+  private async deliverBill(args: {
+    sales: Array<{
+      date: Date;
+      amount: unknown;
+      paymentMethod: string | null;
+      payments: { method: string; amount: unknown }[];
+      customer: { name: string; phone: string | null } | null;
+      soldBy: { firstName: string; lastName: string } | null;
+    }>;
+    billRef: string;
+    total: number;
+    file: Express.Multer.File;
+    adminFile?: Express.Multer.File;
+    sentById?: string;
+    resendUnconfirmed: boolean;
+  }): Promise<SendSaleBillResult> {
+    const { sales, billRef, total, file, adminFile, sentById } = args;
+    const first = sales[0];
+    const customer = first.customer;
+
+    const prior = await this.priorSends(billRef);
+    const customerSent =
+      prior.customer !== null && prior.customer.status !== WhatsAppMessageStatus.FAILED;
+    const customerMaybeSent = isUnconfirmed(prior.customer) && !args.resendUnconfirmed;
+    const needsCustomer = hasSendablePhone(customer?.phone) && !customerSent && !customerMaybeSent;
+    const needsAdmins = !prior.adminsAlerted;
+
+    if (!needsCustomer && !needsAdmins) {
+      this.logger.log(`Bill ${billRef}: already sent, not sending it again`);
+      return {
+        billRef,
+        mediaUrl: null,
+        customer: prior.customer,
+        adminAlerts: 0,
+        alreadySent: !customerMaybeSent,
+        unconfirmed: customerMaybeSent,
+      };
+    }
+
     const pieces = `${sales.length} saree${sales.length === 1 ? "" : "s"}`;
     const payment = billPaymentText(sales);
     const staffName = first.soldBy
@@ -163,22 +294,24 @@ export class WhatsAppSalesService {
     // and so does reading who is on the admin feed, which needs neither.
     const [mediaUrl, adminUrl, adminNumbers] = await Promise.all([
       this.uploadDocument(file),
-      adminFile ? this.uploadDocument(adminFile) : Promise.resolve(null),
-      this.adminNumbers(),
+      adminFile && needsAdmins ? this.uploadDocument(adminFile) : Promise.resolve(null),
+      needsAdmins ? this.adminNumbers() : Promise.resolve([] as string[]),
     ]);
     const media = { url: mediaUrl, filename: `${billRef}.pdf` };
     const adminMedia = adminUrl ? { url: adminUrl, filename: `${billRef}-admin.pdf` } : media;
 
-    const customerMessage = await this.sendCustomerCopy({
-      customer,
-      billRef,
-      date: first.date,
-      total,
-      pieces,
-      payment,
-      media,
-      sentById,
-    });
+    const customerMessage = needsCustomer
+      ? await this.sendCustomerCopy({
+          customer,
+          billRef,
+          date: first.date,
+          total,
+          pieces,
+          payment,
+          media,
+          sentById,
+        })
+      : prior.customer;
 
     // The admin alerts go out after the response, not before it. Each one is a
     // separate AiSensy call (up to 15s apiece, sent one at a time — see
@@ -186,26 +319,34 @@ export class WhatsAppSalesService {
     // wait well past the browser's timeout and show "The server took too long
     // to respond" for a bill that had in fact reached the customer — and the
     // retry then sent it twice. Every alert still records its own
-    // WhatsAppMessage row, so a failure is as visible as before.
-    void this.sendAdminAlerts(adminNumbers, {
-      customerName: customer?.name ?? null,
-      billRef,
-      date: first.date,
-      total,
-      payment,
-      staffName,
-      media: adminMedia,
-      sentById,
-    }).catch((error: unknown) => {
-      const message = error instanceof Error ? error.message : String(error);
-      this.logger.error(`Bill ${billRef}: admin sale alerts failed: ${message}`);
-    });
+    // WhatsAppMessage row, so a failure is as visible as before. A retry for a
+    // customer copy that failed must not tell the owners a second time.
+    if (needsAdmins) {
+      this.adminAlertsRunning.add(billRef);
+      void this.sendAdminAlerts(adminNumbers, {
+        customerName: customer?.name ?? null,
+        billRef,
+        date: first.date,
+        total,
+        payment,
+        staffName,
+        media: adminMedia,
+        sentById,
+      })
+        .catch((error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          this.logger.error(`Bill ${billRef}: admin sale alerts failed: ${message}`);
+        })
+        .finally(() => this.adminAlertsRunning.delete(billRef));
+    }
 
     return {
       billRef,
       mediaUrl,
       customer: customerMessage,
       adminAlerts: adminNumbers.length,
+      alreadySent: false,
+      unconfirmed: isUnconfirmed(customerMessage),
     };
   }
 
@@ -235,7 +376,7 @@ export class WhatsAppSalesService {
     }
 
     return this.whatsapp.sendTemplate({
-      campaignName: "bk_retail_bill_",
+      campaignName: CUSTOMER_CAMPAIGN,
       destination: phone,
       recipientName: args.customer?.name ?? "Customer",
       templateParams: [
@@ -293,7 +434,7 @@ export class WhatsAppSalesService {
     for (const destination of numbers) {
       sent.push(
         await this.whatsapp.sendTemplate({
-          campaignName: "bk_admin_sale_alert_",
+          campaignName: ADMIN_CAMPAIGN,
           destination,
           recipientName: "Admin",
           templateParams,
@@ -320,6 +461,11 @@ export class WhatsAppSalesService {
  * carried the previous day's date.
  */
 const SHOP_TIME_ZONE = "Asia/Kolkata";
+
+/** "—" is what the retail flow stores for a walk-in who gave no number. */
+function hasSendablePhone(phone: string | null | undefined): boolean {
+  return /\d/.test(phone?.trim() ?? "");
+}
 
 /** "27 Aug 2026" */
 function formatDate(date: Date): string {

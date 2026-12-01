@@ -1,6 +1,14 @@
 import React from "react";
 import { motion } from "motion/react";
-import { Check, Printer, MessageSquare, Plus } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  Loader2,
+  Printer,
+  MessageSquare,
+  Plus,
+  RotateCw,
+} from "lucide-react";
 import { toast } from "sonner";
 import { C, F, Card, Btn, HeroHeader } from "./theme";
 import type { SaleLine } from "./sale-cart";
@@ -49,6 +57,100 @@ function hasSendablePhone(phone: string): boolean {
   return /\d/.test(phone.trim());
 }
 
+/**
+ * Where the WhatsApp send stands. The button follows it so staff can see at
+ * a glance whether to wait, do nothing, or try again — and never has a reason
+ * to tap a bill out twice.
+ */
+type SendState =
+  | { kind: "idle" }
+  | { kind: "preparing" }
+  | { kind: "sending" }
+  | { kind: "sent"; alreadySent: boolean; at: Date }
+  | { kind: "failed" }
+  | { kind: "unconfirmed" };
+
+function sendButtonLabel(send: SendState, hasPhone: boolean): string {
+  switch (send.kind) {
+    case "preparing":
+      return "Preparing bill…";
+    case "sending":
+      return "Sending on WhatsApp…";
+    case "sent":
+      return "Sent on WhatsApp";
+    case "failed":
+      return "Try again on WhatsApp";
+    case "unconfirmed":
+      return "Send again anyway";
+    default:
+      return hasPhone ? "Send to Customer on WhatsApp" : "Send to Admin on WhatsApp";
+  }
+}
+
+function sendButtonIcon(send: SendState): React.ReactNode {
+  switch (send.kind) {
+    case "preparing":
+    case "sending":
+      return <Loader2 size={16} className="animate-spin" />;
+    case "sent":
+      return <Check size={16} />;
+    case "failed":
+    case "unconfirmed":
+      return <RotateCw size={16} />;
+    default:
+      return <MessageSquare size={16} />;
+  }
+}
+
+/** One line under the button saying what just happened, so a toast that
+ *  vanished doesn't leave staff guessing whether to tap again. */
+function SendStatusNote({ send, custName }: { send: SendState; custName: string }) {
+  const style: React.CSSProperties = {
+    fontFamily: F.u,
+    fontSize: 12,
+    textAlign: "center",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+  };
+  const who = custName || "the customer";
+  switch (send.kind) {
+    case "sending":
+    case "preparing":
+      return (
+        <div style={{ ...style, color: C.muted }} aria-live="polite">
+          Please wait — the bill is on its way. No need to tap again.
+        </div>
+      );
+    case "sent":
+      return (
+        <div style={{ ...style, color: C.green }} aria-live="polite">
+          <Check size={13} />
+          {send.alreadySent
+            ? "Already sent earlier — it was not sent twice."
+            : `Sent at ${send.at.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}.`}
+        </div>
+      );
+    case "failed":
+      return (
+        <div style={{ ...style, color: C.crim }} aria-live="polite">
+          <AlertTriangle size={13} />
+          Not sent. Tap Try again — it will never go out twice.
+        </div>
+      );
+    case "unconfirmed":
+      return (
+        <div style={{ ...style, color: C.gold }} aria-live="polite">
+          <AlertTriangle size={13} />
+          WhatsApp didn't confirm it. Ask {who} if they got it before sending again.
+        </div>
+      );
+    default:
+      return null;
+  }
+}
+
 /** How the WhatsApp copies are drawn — see exportDocumentPdfBlob's options. */
 const WHATSAPP_PDF = { scale: 2, jpegQuality: 0.85 };
 
@@ -67,9 +169,13 @@ export function NewSaleSuccessView({
   onResetSale,
   onSendSettled,
 }: NewSaleSuccessViewProps) {
-  const [sending, setSending] = React.useState(false);
-  const [sent, setSent] = React.useState(false);
+  const [send, setSend] = React.useState<SendState>({ kind: "idle" });
+  // A ref, not state: two taps landing before React re-renders would both
+  // read `send` as idle. The server refuses to send one bill twice anyway;
+  // this keeps the second tap from even drawing the PDFs again.
+  const inFlight = React.useRef(false);
   const settledOnce = React.useRef(false);
+  const sending = send.kind === "preparing" || send.kind === "sending";
 
   const hasPhone = hasSendablePhone(phone);
   const canSend = saleRefs.length > 0;
@@ -77,8 +183,12 @@ export function NewSaleSuccessView({
   const soldAt = React.useMemo(() => new Date(), []);
 
   const handleSend = async () => {
-    if (sending || !canSend) return;
-    setSending(true);
+    if (inFlight.current || !canSend) return;
+    // Sending again a copy that may already be on the customer's phone is
+    // only ever staff's choice, from the "Send again anyway" button.
+    const resendUnconfirmed = send.kind === "unconfirmed";
+    inFlight.current = true;
+    setSend({ kind: "preparing" });
     const toastId = toast.loading(`Preparing bill ${billRef}…`);
     try {
       // The bill is drawn from what the server recorded, not from the basket
@@ -114,6 +224,9 @@ export function NewSaleSuccessView({
         ...WHATSAPP_PDF,
       });
 
+      setSend({ kind: "sending" });
+      toast.loading(`Sending bill ${billRef} on WhatsApp…`, { id: toastId });
+
       // The total is declared with the upload: the server cannot read inside
       // the PDF, so it checks what this bill says against the sales on it and
       // refuses to send a copy that disagrees.
@@ -124,37 +237,54 @@ export function NewSaleSuccessView({
         pdf,
         billRef,
         adminPdf,
-        recorded.total
+        recorded.total,
+        resendUnconfirmed
       );
 
-      // The backend answers 200 with a FAILED row when AiSensy refused or
-      // timed out on the customer's copy. Reporting that as "sent" left the
-      // customer without a bill and nobody aware of it; leave the button up
-      // as the retry instead.
-      if (result.customer?.status === "FAILED") {
-        toast.error(
-          `Couldn't send the bill to ${custName || "the customer"} on WhatsApp — tap the button to try again.`,
+      const who = custName || "the customer";
+      // Timed out at WhatsApp: it may be on the customer's phone already, so
+      // it is never resent on its own — staff check, then choose.
+      if (result.unconfirmed) {
+        setSend({ kind: "unconfirmed" });
+        toast.warning(
+          `WhatsApp didn't confirm the bill reached ${who}. Check with them before sending again.`,
           { id: toastId }
         );
         return;
       }
-      setSent(true);
+      // The backend answers 200 with a FAILED row when AiSensy refused the
+      // customer's copy. Leave the button up as the retry.
+      if (result.customer?.status === "FAILED") {
+        setSend({ kind: "failed" });
+        toast.error(`Couldn't send the bill to ${who} on WhatsApp — tap Try again.`, {
+          id: toastId,
+        });
+        return;
+      }
+      setSend({ kind: "sent", alreadySent: result.alreadySent === true, at: new Date() });
 
-      // The customer copy is skipped server-side when no number is on the
-      // customer record — the admin feed still went out, and saying "sent"
-      // flatly would be wrong.
-      if (result.customer) {
-        toast.success(`Bill sent to ${custName || "the customer"} on WhatsApp`, { id: toastId });
+      if (result.alreadySent) {
+        toast.success(`Bill ${billRef} was already sent on WhatsApp — not sent twice`, {
+          id: toastId,
+        });
+      } else if (result.customer) {
+        toast.success(`Bill sent to ${who} on WhatsApp`, { id: toastId });
       } else {
+        // The customer copy is skipped server-side when no number is on the
+        // customer record — the admin feed still went out.
         toast.success("Bill sent to the admin team — the customer has no number on file", {
           id: toastId,
         });
       }
     } catch (err: unknown) {
+      // A request that timed out in the browser may still have finished on
+      // the server; Try again is safe because the server answers "already
+      // sent" instead of sending twice.
+      setSend({ kind: "failed" });
       const message = isApiError(err) ? err.message : "Couldn't send the bill on WhatsApp.";
       toast.error(message, { id: toastId });
     } finally {
-      setSending(false);
+      inFlight.current = false;
       if (!settledOnce.current) {
         settledOnce.current = true;
         onSendSettled?.();
@@ -350,20 +480,14 @@ export function NewSaleSuccessView({
           style={{ width: "100%", background: C.burg }}
         />
         <Btn
-          label={
-            sending
-              ? "Sending…"
-              : sent
-                ? "Sent on WhatsApp"
-                : hasPhone
-                  ? "Send to Customer on WhatsApp"
-                  : "Send to Admin on WhatsApp"
-          }
-          icon={<MessageSquare size={16} />}
+          label={sendButtonLabel(send, hasPhone)}
+          icon={sendButtonIcon(send)}
           onClick={handleSend}
-          disabled={!canSend || sending || sent}
-          style={{ width: "100%", background: C.green }}
+          disabled={!canSend || sending || send.kind === "sent"}
+          style={{ width: "100%" }}
+          variant={send.kind === "unconfirmed" ? "gold" : "green"}
         />
+        <SendStatusNote send={send} custName={custName} />
         {!hasPhone && (
           <div
             style={{ fontFamily: F.u, fontSize: 12, color: C.muted, textAlign: "center" as const }}

@@ -31,18 +31,22 @@ export const whatsappApi = {
   /** `billTotal` is the total printed on `pdf`. The server cannot read inside
    *  the file, so it checks this against the sales on the bill and refuses to
    *  send a copy that disagrees with what was recorded. */
+  /** `resendUnconfirmed` sends the customer's copy again even though the last
+   *  try may have reached them (AiSensy timed out) — only on staff's say-so. */
   sendSaleBill: (
     saleRefs: string[],
     pdf: Blob,
     billRef: string,
     adminPdf?: Blob,
-    billTotal?: number
+    billTotal?: number,
+    resendUnconfirmed?: boolean
   ) => {
     const form = new FormData();
     form.append("saleRefs", JSON.stringify(saleRefs));
     form.append("file", pdf, `${billRef}.pdf`);
     if (adminPdf) form.append("adminFile", adminPdf, `${billRef}-admin.pdf`);
     if (billTotal !== undefined) form.append("billTotal", String(billTotal));
+    if (resendUnconfirmed) form.append("resendUnconfirmed", "true");
     return apiClient.postForm<SendSaleBillResult>("/whatsapp/send-sale-bill", form, {
       timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
     });
@@ -51,10 +55,17 @@ export const whatsappApi = {
 
 export interface SendSaleBillResult {
   billRef: string;
-  mediaUrl: string;
+  /** null when nothing new was uploaded (the bill had already gone). */
+  mediaUrl: string | null;
   /** null when the customer has no phone number on file. */
   customer: WhatsAppMessage | null;
   /** How many admin alerts were queued. They go out after this response
    *  (see WhatsAppSalesService), each recording its own WhatsAppMessage row. */
   adminAlerts: number;
+  /** Nothing new was sent — this bill had already gone out. The server
+   *  never sends one bill twice, however many times the button is tapped. */
+  alreadySent?: boolean;
+  /** The customer's copy timed out at WhatsApp: it may or may not have
+   *  arrived, so it is not resent unless staff ask with resendUnconfirmed. */
+  unconfirmed?: boolean;
 }

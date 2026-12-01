@@ -7,6 +7,13 @@ import { SendTemplateInput } from "./whatsapp.types";
 const DEFAULT_AISENSY_API_URL = "https://backend.aisensy.com/campaign/t1/api/v2";
 
 /**
+ * Starts the errorMessage of a FAILED message whose AiSensy call timed out.
+ * Such a message may still have been delivered, so it must not be resent
+ * without someone deciding to.
+ */
+export const UNCONFIRMED_SEND = "No reply from AiSensy — it may still have been delivered.";
+
+/**
  * Meta's button component for an AUTHENTICATION template's copy-code button.
  * The sub_type is "url" (not "copy_code") and the parameter is plain text —
  * that is the shape Meta's Cloud API documents for authentication templates,
@@ -119,8 +126,7 @@ export class WhatsAppService {
       // updates the contact record under this name. Passing our own business
       // name here (the intuitive reading) labels every contact in the AiSensy
       // CRM as the business itself.
-      userName:
-        input.recipientName ?? this.config.get<string>("AISENSY_SENDER_NAME") ?? "Customer",
+      userName: input.recipientName ?? this.config.get<string>("AISENSY_SENDER_NAME") ?? "Customer",
       templateParams: (input.templateParams ?? []).map(String),
       source: "erp-portal",
       ...(input.copyCode ? { buttons: buildCopyCodeButton(input.copyCode) } : {}),
@@ -159,9 +165,7 @@ export class WhatsAppService {
       // yield "[object Object]" and silently read as "not accepted".
       const accepted =
         res.ok &&
-        (payload.success === undefined ||
-          payload.success === "true" ||
-          payload.success === true);
+        (payload.success === undefined || payload.success === "true" || payload.success === true);
 
       if (!accepted) {
         const message =
@@ -190,7 +194,17 @@ export class WhatsAppService {
         },
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Unknown transport error";
+      // A timeout is not a refusal: AiSensy may well have taken the message
+      // and simply answered late — which is how one bill reached a customer
+      // twice when the counter retried it. The message is marked so a retry
+      // can tell "never went" from "may have gone" (see UNCONFIRMED_SEND).
+      const timedOut =
+        error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+      const message = timedOut
+        ? `${UNCONFIRMED_SEND} ${error.message}`
+        : error instanceof Error
+          ? error.message
+          : "Unknown transport error";
       this.logger.error(`AiSensy transport error: ${message}`);
       return this.prisma.whatsAppMessage.update({
         where: { id: record.id },
