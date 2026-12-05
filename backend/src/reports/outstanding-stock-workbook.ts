@@ -180,34 +180,60 @@ function totalRow(sheet: ExcelJS.Worksheet, cols: Col[], values: ExcelJS.CellVal
 
 // ── Summary ──────────────────────────────────────────────────────────────────
 
-function summaryCols(kind: "supplier" | "weaver"): Col[] {
+/** Column width that fits the longest text, within sane bounds. */
+function fitWidth(texts: string[], min: number, max: number): number {
+  return Math.min(max, Math.max(min, ...texts.map((t) => t.length + 3)));
+}
+
+/**
+ * Both summary tables share one set of columns, so the name and town columns
+ * are sized to the longest value across suppliers and weavers alike — a town
+ * like "DHARMAVARAM, Andhra Pradesh" must never be clipped.
+ */
+function summaryCols(kind: "supplier" | "weaver", report: OutstandingStockReport): Col[] {
+  const all = [...report.suppliers, ...report.weavers];
   return [
     { header: "Rank", width: 6, align: "center" },
-    { header: kind === "supplier" ? "Supplier" : "Weaver", width: 30 },
-    { header: kind === "supplier" ? "Town" : "Code · Village", width: 20 },
-    { header: "Received", width: 10, align: "right", numFmt: COUNT },
+    {
+      header: kind === "supplier" ? "Supplier" : "Weaver",
+      width: fitWidth(
+        all.map((x) => x.name),
+        24,
+        48,
+      ),
+    },
+    {
+      header: kind === "supplier" ? "Town" : "Code · Village",
+      width: fitWidth(
+        all.map((x) => x.detail),
+        18,
+        44,
+      ),
+    },
+    { header: "Received", width: 11, align: "right", numFmt: COUNT },
     { header: "Sold", width: 9, align: "right", numFmt: COUNT },
-    { header: "Sell-through", width: 11, align: "right", numFmt: PCT },
-    { header: "Sales ₹", width: 14, align: "right", numFmt: MONEY },
+    { header: "Sell-through", width: 13, align: "right", numFmt: PCT },
+    { header: "Sales ₹", width: 15, align: "right", numFmt: MONEY },
     { header: "In Stock", width: 10, align: "right", numFmt: COUNT },
     {
       header: kind === "supplier" ? "Stock Cost ₹" : "—",
-      width: 14,
+      width: 15,
       align: "right",
       numFmt: MONEY,
     },
-    { header: "Stock Value ₹", width: 14, align: "right", numFmt: MONEY },
-    { header: "Oldest (days)", width: 11, align: "right", numFmt: COUNT },
+    { header: "Stock Value ₹", width: 15, align: "right", numFmt: MONEY },
+    { header: "Oldest (days)", width: 14, align: "right", numFmt: COUNT },
   ];
 }
 
 function summaryTable(
   sheet: ExcelJS.Worksheet,
+  report: OutstandingStockReport,
   kind: "supplier" | "weaver",
   sources: StockSource[],
   totals: StockGroupTotals,
 ): void {
-  const cols = summaryCols(kind);
+  const cols = summaryCols(kind, report);
   const width = cols.length;
   const label = kind === "supplier" ? "SUPPLIERS" : "WEAVERS";
   bar(sheet, width, `${label} — ranked by sarees sold`, {
@@ -273,7 +299,7 @@ function summaryTable(
 
 function addSummarySheet(workbook: ExcelJS.Workbook, report: OutstandingStockReport): void {
   const sheet = workbook.addWorksheet("Summary", { views: [{ showGridLines: false }] });
-  const cols = summaryCols("supplier");
+  const cols = summaryCols("supplier", report);
   sheet.columns = cols.map((c) => ({ width: c.width }));
   setupPrint(sheet, "Outstanding Stock Report");
   const width = cols.length;
@@ -303,9 +329,9 @@ function addSummarySheet(workbook: ExcelJS.Workbook, report: OutstandingStockRep
     { fill: C.cream, bold: true, size: 10, height: 22 },
   );
   sheet.addRow([]);
-  summaryTable(sheet, "supplier", report.suppliers, s);
+  summaryTable(sheet, report, "supplier", report.suppliers, s);
   sheet.addRow([]);
-  summaryTable(sheet, "weaver", report.weavers, w);
+  summaryTable(sheet, report, "weaver", report.weavers, w);
 }
 
 // ── Per-source stock sheets ──────────────────────────────────────────────────
@@ -398,8 +424,131 @@ function sourceFigures(s: StockSource, kind: "supplier" | "weaver"): string {
   return parts.join("   ·   ");
 }
 
+/** The hidden sheet behind the dropdowns and search boxes. */
+const LOOKUP_SHEET = "Lookup";
+
+/**
+ * Where one stock sheet keeps its lookup lists on the hidden Lookup sheet:
+ * suppliers in A–E, weavers in G–K, so the two never overlap.
+ *   jump    dropdown label ("#1 RAVI SILKS") → row of that block's title bar
+ *   search  searchable text (code + name, or name + town) → row, label
+ */
+const LOOKUP_COLS = {
+  supplier: { jumpLabel: "A", jumpRow: "B", text: "C", row: "D", label: "E" },
+  weaver: { jumpLabel: "G", jumpRow: "H", text: "I", row: "J", label: "K" },
+} as const;
+
+/** Cells of the hidden Lookup sheet, collected while the stock sheets are written. */
+type LookupCells = Map<string, string | number>;
+
+/** An in-workbook link target, "#Suppliers!A12". */
+const at = (sheetName: string, row: number) => `#${sheetName}!A${row}`;
+
+/**
+ * An in-workbook link as a HYPERLINK formula, with the text cached so it
+ * shows even where formulas are not run. Not ExcelJS's own hyperlink value:
+ * that also writes an external relationship to the same target, which Excel
+ * can try to open as a file instead of jumping within the workbook.
+ */
+function link(cell: ExcelJS.Cell, text: string, target: string, color: string = C.burgundy): void {
+  const quoted = (v: string) => `"${v.replace(/"/g, '""')}"`;
+  cell.value = { formula: `HYPERLINK(${quoted(target)},${quoted(text)})`, result: text };
+  cell.font = { ...cell.font, underline: true, color: { argb: color } };
+}
+
+/**
+ * Rows 1–5 of a stock sheet, frozen so they stay on screen while scrolling:
+ * the title, a dropdown that jumps to any supplier, and a search box that
+ * finds a saree code (or part of one — its serial, its bill) or a name.
+ *
+ * Both are formulas over the hidden Lookup sheet, so they work wherever the
+ * file is opened in a spreadsheet app (Excel, Excel on a phone); a plain
+ * preview that cannot run formulas still has the clickable index below.
+ */
+function addNavigator(
+  sheet: ExcelJS.Worksheet,
+  width: number,
+  kind: "supplier" | "weaver",
+  firstLabel: string,
+  count: number,
+): void {
+  const L = LOOKUP_COLS[kind];
+  const who = kind === "supplier" ? "supplier" : "weaver";
+  const self = sheet.name;
+  const label = (row: number, text: string) => {
+    sheet.mergeCells(row, 1, row, 2);
+    const cell = sheet.getCell(row, 1);
+    cell.value = text;
+    cell.font = { bold: true, size: 10, color: { argb: C.burgundy } };
+    cell.alignment = { vertical: "middle", horizontal: "right", indent: 1 };
+  };
+  const input = (row: number): ExcelJS.Cell => {
+    sheet.mergeCells(row, 3, row, 5);
+    const cell = sheet.getCell(row, 3);
+    cell.font = { bold: true, size: 10, color: { argb: C.ink } };
+    cell.fill = fill(C.gold);
+    cell.border = {
+      top: { style: "medium", color: { argb: C.burgundy } },
+      left: { style: "medium", color: { argb: C.burgundy } },
+      bottom: { style: "medium", color: { argb: C.burgundy } },
+      right: { style: "medium", color: { argb: C.burgundy } },
+    };
+    cell.alignment = { vertical: "middle", indent: 1 };
+    return cell;
+  };
+  const output = (row: number, formula: string, result: string): void => {
+    sheet.mergeCells(row, 6, row, width);
+    const cell = sheet.getCell(row, 6);
+    cell.value = { formula, result };
+    cell.font = { bold: true, underline: true, size: 10, color: { argb: C.burgundy } };
+    cell.alignment = { vertical: "middle", indent: 1 };
+  };
+
+  // Row 3 — jump to a supplier.
+  sheet.getRow(3).height = 24;
+  label(3, `Go to ${who} ▸`);
+  const pick = input(3);
+  pick.value = firstLabel;
+  pick.dataValidation = {
+    type: "list",
+    allowBlank: true,
+    formulae: [`${LOOKUP_SHEET}!$${L.jumpLabel}$1:$${L.jumpLabel}$${count}`],
+    showErrorMessage: true,
+    errorTitle: "Pick from the list",
+    error: `Choose a ${who} from the dropdown.`,
+  };
+  const jump = `VLOOKUP(C3,${LOOKUP_SHEET}!$${L.jumpLabel}:$${L.jumpRow},2,FALSE)`;
+  output(
+    3,
+    `IF(C3="","Pick a ${who} from the list",IFERROR(HYPERLINK("#${self}!A"&${jump},"Open "&C3&"  ➜"),"Pick a ${who} from the list"))`,
+    `Open ${firstLabel}  ➜`,
+  );
+
+  // Row 4 — search a code or a name.
+  sheet.getRow(4).height = 24;
+  label(4, "Search code / name ▸");
+  input(4);
+  const match = `MATCH("*"&C4&"*",${LOOKUP_SHEET}!$${L.text}:$${L.text},0)`;
+  output(
+    4,
+    `IF(C4="","Type a saree code, serial or ${who} name in the box, then press Enter",` +
+      `IFERROR(HYPERLINK("#${self}!A"&INDEX(${LOOKUP_SHEET}!$${L.row}:$${L.row},${match}),` +
+      `"Found "&INDEX(${LOOKUP_SHEET}!$${L.label}:$${L.label},${match})&"  ➜ click to open"),"No match for "&C4))`,
+    `Type a saree code, serial or ${who} name in the box, then press Enter`,
+  );
+
+  bar(
+    sheet,
+    width,
+    `Pick a ${who} or type in a box, then click the link beside it. ` +
+      "Or click a name in the index below. Every block has an “▲ Index” link back up.",
+    { color: C.muted, size: 8, italic: true, height: 16 },
+  );
+}
+
 function addStockSheet(
   workbook: ExcelJS.Workbook,
+  lookup: LookupCells,
   report: OutstandingStockReport,
   kind: "supplier" | "weaver",
 ): void {
@@ -413,6 +562,8 @@ function addStockSheet(
   const daysCol = cols.findIndex((c) => c.key === "days") + 1;
   const withStock = sources.filter((s) => s.inStock > 0);
   const soldOut = sources.length - withStock.length;
+  const L = LOOKUP_COLS[kind];
+  const jumpLabel = (s: StockSource) => `#${s.rank} ${s.name}`;
 
   bar(sheet, width, `Outstanding Stock — ${title}, best-selling first`, {
     bold: true,
@@ -442,15 +593,70 @@ function addStockSheet(
     return;
   }
 
+  addNavigator(sheet, width, kind, jumpLabel(withStock[0]), withStock.length);
+  sheet.views = [{ state: "frozen", ySplit: 5, showGridLines: false }];
+
+  // ── Index: every source with stock, one click to its block ──
+  sheet.addRow([]);
+  const indexTitle = bar(
+    sheet,
+    width,
+    `${kind === "supplier" ? "SUPPLIER" : "WEAVER"} INDEX — click a name to jump to its stock`,
+    { fill: C.burgundy, color: C.white, bold: true, size: 11, height: 22 },
+  );
+  const indexCols: Col[] = [
+    { header: "Rank", width: 0, align: "center" },
+    { header: kind === "supplier" ? "Supplier" : "Weaver", width: 0 },
+    { header: "", width: 0 },
+    { header: kind === "supplier" ? "Town" : "Code · Village", width: 0 },
+    { header: "", width: 0 },
+    { header: "Sold", width: 0, align: "right", numFmt: COUNT },
+    { header: "In Stock", width: 0, align: "right", numFmt: COUNT },
+    { header: "Stock Value ₹", width: 0, align: "right", numFmt: MONEY },
+  ];
+  const indexHeader = headerRow(sheet, indexCols);
+  sheet.mergeCells(indexHeader.number, 2, indexHeader.number, 3);
+  sheet.mergeCells(indexHeader.number, 4, indexHeader.number, 5);
+  const indexLinks: { cell: ExcelJS.Cell; source: StockSource }[] = [];
+  withStock.forEach((s, i) => {
+    const row = bodyRow(
+      sheet,
+      indexCols,
+      [s.rank, s.name, "", s.detail, "", s.sold, s.inStock, s.stockValue],
+      i % 2 === 1,
+    );
+    sheet.mergeCells(row.number, 2, row.number, 3);
+    sheet.mergeCells(row.number, 4, row.number, 5);
+    indexLinks.push({ cell: row.getCell(2), source: s });
+  });
+  // The blocks start on a fresh page, after the index.
+  sheet.lastRow!.addPageBreak();
+
+  const blockRow = new Map<StockSource, number>();
+  let lookupRow = 0;
+  const searchRow = (text: string, row: number, label: string) => {
+    lookupRow += 1;
+    lookup.set(`${L.text}${lookupRow}`, text);
+    lookup.set(`${L.row}${lookupRow}`, row);
+    lookup.set(`${L.label}${lookupRow}`, label);
+  };
+
   withStock.forEach((s, index) => {
     sheet.addRow([]);
-    bar(sheet, width, `#${s.rank}   ${s.name}   ·   ${s.detail}`, {
-      fill: C.burgundy,
-      color: C.white,
-      bold: true,
-      size: 12,
-      height: 24,
-    });
+    const titleRow = sheet.addRow([`#${s.rank}   ${s.name}   ·   ${s.detail}`]);
+    sheet.mergeCells(titleRow.number, 1, titleRow.number, width - 1);
+    for (let c = 1; c <= width; c++) titleRow.getCell(c).fill = fill(C.burgundy);
+    const titleCell = titleRow.getCell(1);
+    titleCell.font = { bold: true, size: 12, color: { argb: C.white } };
+    titleCell.alignment = { vertical: "middle", indent: 1 };
+    const back = titleRow.getCell(width);
+    link(back, "▲ Index", at(sheet.name, indexTitle.number), C.white);
+    back.font = { ...back.font, size: 9, bold: true };
+    back.alignment = { vertical: "middle", horizontal: "center" };
+    titleRow.height = 24;
+    blockRow.set(s, titleRow.number);
+    searchRow(`${s.name} ${s.detail}`, titleRow.number, jumpLabel(s));
+
     bar(sheet, width, sourceFigures(s, kind), { fill: C.cream, size: 9, height: 20 });
     headerRow(sheet, cols);
 
@@ -466,6 +672,11 @@ function addStockSheet(
       if (p.daysInStock > 90) {
         row.getCell(daysCol).font = { size: 9, bold: true, color: { argb: C.red } };
       }
+      searchRow(
+        `${p.sareeId} ${p.reference} ${s.name}`,
+        row.number,
+        `${p.sareeId} (${jumpLabel(s)})`,
+      );
     });
 
     const last = totalRow(
@@ -476,6 +687,16 @@ function addStockSheet(
     // Next supplier starts on a fresh printed page.
     if (index < withStock.length - 1) last.addPageBreak();
   });
+
+  // Now every block's row is known: wire up the index links and the dropdown list.
+  for (const { cell, source } of indexLinks) {
+    link(cell, source.name, at(sheet.name, blockRow.get(source)!));
+    cell.font = { ...cell.font, bold: true, size: 9 };
+  }
+  withStock.forEach((s, i) => {
+    lookup.set(`${L.jumpLabel}${i + 1}`, jumpLabel(s));
+    lookup.set(`${L.jumpRow}${i + 1}`, blockRow.get(s)!);
+  });
 }
 
 export async function buildOutstandingStockWorkbook(
@@ -484,10 +705,18 @@ export async function buildOutstandingStockWorkbook(
   const workbook = new ExcelJS.Workbook();
   workbook.creator = "Beere Kesava & Brothers Silks ERP";
   workbook.created = report.generatedAt;
+  // The jump and search cells are formulas: have Excel work them out on open.
+  workbook.calcProperties.fullCalcOnLoad = true;
 
+  const lookup: LookupCells = new Map();
   addSummarySheet(workbook, report);
-  addStockSheet(workbook, report, "supplier");
-  addStockSheet(workbook, report, "weaver");
+  addStockSheet(workbook, lookup, report, "supplier");
+  addStockSheet(workbook, lookup, report, "weaver");
+
+  // Written last so it sits after the visible sheets; hidden, it is only the
+  // list behind the dropdowns and the text the search boxes look through.
+  const sheet = workbook.addWorksheet(LOOKUP_SHEET, { state: "hidden" });
+  for (const [address, value] of lookup) sheet.getCell(address).value = value;
 
   return Buffer.from(await workbook.xlsx.writeBuffer());
 }

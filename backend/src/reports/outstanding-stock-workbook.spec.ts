@@ -91,8 +91,13 @@ function rowsText(sheet: ExcelJS.Worksheet): string[] {
 describe("buildOutstandingStockWorkbook", () => {
   it("writes Summary, Suppliers and Weavers sheets, print-ready on A4 landscape", async () => {
     const wb = await load(await buildOutstandingStockWorkbook(sampleReport()));
-    expect(wb.worksheets.map((s) => s.name)).toEqual(["Summary", "Suppliers", "Weavers"]);
-    for (const sheet of wb.worksheets) {
+    expect(wb.worksheets.map((s) => [s.name, s.state])).toEqual([
+      ["Summary", "visible"],
+      ["Suppliers", "visible"],
+      ["Weavers", "visible"],
+      ["Lookup", "hidden"],
+    ]);
+    for (const sheet of wb.worksheets.slice(0, 3)) {
       expect(sheet.pageSetup).toMatchObject({
         paperSize: 9,
         orientation: "landscape",
@@ -119,19 +124,20 @@ describe("buildOutstandingStockWorkbook", () => {
     const text = rowsText(sheet);
     const blocks = text.filter((r) => r.startsWith("#"));
     expect(blocks).toEqual([
-      "#1   Fast Sarees   ·   Dharmavaram",
-      "#3   Slow Silks   ·   Bangalore",
+      "#1   Fast Sarees   ·   Dharmavaram | ▲ Index",
+      "#3   Slow Silks   ·   Bangalore | ▲ Index",
     ]);
 
     const codes = text.filter((r) => /^\d+ \| [A-Z]+-/.test(r)).map((r) => r.split(" | ")[1]);
     expect(codes).toEqual(["FAST-F1-001-03", "SLOW-S1-001-01", "SLOW-S1-001-02", "SLOW-S1-001-03"]);
   });
 
-  it("starts each supplier on a new printed page — one break between two blocks, none after the last", async () => {
+  it("starts each supplier on a new printed page", async () => {
     // ExcelJS does not read page breaks back, so check the sheet XML itself.
     const zip = await JSZip.loadAsync(await buildOutstandingStockWorkbook(sampleReport()));
     const suppliersXml = await zip.file("xl/worksheets/sheet2.xml")!.async("string");
-    expect(suppliersXml.match(/<brk /g)).toHaveLength(1);
+    // One after the index, one between the two blocks, none after the last.
+    expect(suppliersXml.match(/<brk /g)).toHaveLength(2);
   });
 
   it("leaves out the Colour column when no purchase line has a colour", async () => {
@@ -156,6 +162,94 @@ describe("buildOutstandingStockWorkbook", () => {
     const wb = await load(
       await buildScheduledWorkbook(OUTSTANDING_STOCK_REPORT_NAME, sampleReport()),
     );
-    expect(wb.worksheets.map((s) => s.name)).toEqual(["Summary", "Suppliers", "Weavers"]);
+    expect(wb.worksheets.map((s) => s.name)).toEqual(["Summary", "Suppliers", "Weavers", "Lookup"]);
+  });
+
+  it("sizes the summary's town column to the longest town", async () => {
+    const report = sampleReport();
+    report.suppliers[0].detail = "RAMIREDDIPATTI, TAMIL NADU, INDIA";
+    const wb = await load(await buildOutstandingStockWorkbook(report));
+    expect(wb.getWorksheet("Summary")!.getColumn(3).width).toBeGreaterThanOrEqual(
+      "RAMIREDDIPATTI, TAMIL NADU, INDIA".length,
+    );
+  });
+
+  describe("finding a supplier on the Suppliers sheet", () => {
+    async function suppliers() {
+      const wb = await load(await buildOutstandingStockWorkbook(sampleReport()));
+      const sheet = wb.getWorksheet("Suppliers")!;
+      const lookup = wb.getWorksheet("Lookup")!;
+      const titleRow = (name: string) => {
+        let found = 0;
+        sheet.eachRow((row, n) => {
+          if (row.getCell(1).text.startsWith("#") && row.getCell(1).text.includes(name)) found = n;
+        });
+        return found;
+      };
+      return { sheet, lookup, titleRow };
+    }
+
+    it("keeps the navigator frozen at the top", async () => {
+      const { sheet } = await suppliers();
+      expect(sheet.views[0]).toMatchObject({ state: "frozen", ySplit: 5 });
+    });
+
+    it("offers every supplier with stock in a dropdown, and jumps to its block", async () => {
+      const { sheet, lookup, titleRow } = await suppliers();
+      const pick = sheet.getCell("C3");
+      expect(pick.value).toBe("#1 Fast Sarees");
+      expect(pick.dataValidation).toMatchObject({ type: "list", formulae: ["Lookup!$A$1:$A$2"] });
+      expect([lookup.getCell("A1").value, lookup.getCell("B1").value]).toEqual([
+        "#1 Fast Sarees",
+        titleRow("Fast Sarees"),
+      ]);
+      expect([lookup.getCell("A2").value, lookup.getCell("B2").value]).toEqual([
+        "#3 Slow Silks",
+        titleRow("Slow Silks"),
+      ]);
+      const go = sheet.getCell("F3").value as ExcelJS.CellFormulaValue;
+      expect(go.formula).toContain('HYPERLINK("#Suppliers!A"&VLOOKUP(C3,Lookup!$A:$B,2,FALSE)');
+    });
+
+    it("searches saree codes and supplier names, pointing at the right row", async () => {
+      const { sheet, lookup, titleRow } = await suppliers();
+      const search = sheet.getCell("F4").value as ExcelJS.CellFormulaValue;
+      expect(search.formula).toContain('MATCH("*"&C4&"*",Lookup!$C:$C,0)');
+
+      const rows: [string, number][] = [];
+      lookup
+        .getColumn("C")
+        .eachCell((cell, n) => rows.push([cell.text, Number(lookup.getCell(`D${n}`).value)]));
+      // The supplier's own title comes before its pieces, so a name search lands on the block.
+      expect(rows[0]).toEqual(["Fast Sarees Dharmavaram", titleRow("Fast Sarees")]);
+      const piece = rows.find(([text]) => text.startsWith("SLOW-S1-001-02"))!;
+      expect(sheet.getCell(`B${piece[1]}`).text).toBe("SLOW-S1-001-02");
+    });
+
+    it("links each index name to its block, and each block back to the index", async () => {
+      const { sheet, titleRow } = await suppliers();
+      const links: { text: string; formula: string }[] = [];
+      sheet.eachRow((row) =>
+        row.eachCell((cell) => {
+          if (cell.isMerged && cell.master !== cell) return;
+          const v = cell.value as ExcelJS.CellFormulaValue;
+          if (v && typeof v === "object" && "formula" in v && v.formula.startsWith("HYPERLINK(")) {
+            links.push({ text: cell.text, formula: v.formula });
+          }
+        }),
+      );
+      const indexLinks = links.filter((l) => !l.text.startsWith("▲"));
+      expect(indexLinks).toEqual([
+        {
+          text: "Fast Sarees",
+          formula: `HYPERLINK("#Suppliers!A${titleRow("Fast Sarees")}","Fast Sarees")`,
+        },
+        {
+          text: "Slow Silks",
+          formula: `HYPERLINK("#Suppliers!A${titleRow("Slow Silks")}","Slow Silks")`,
+        },
+      ]);
+      expect(links.filter((l) => l.text === "▲ Index")).toHaveLength(2);
+    });
   });
 });
