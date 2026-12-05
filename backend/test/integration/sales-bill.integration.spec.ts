@@ -81,8 +81,8 @@ describe("Sales — a whole bill in one request (integration)", () => {
     expect(sales.map((s) => s.sareeId)).toEqual(ids);
     const refNumbers = sales.map((s) => Number(s.saleRef.split("-").pop()));
     expect(refNumbers).toEqual([...refNumbers].sort((a, b) => a - b));
-    expect(sales[0]!.paymentMethod).toBe("split");
-    expect(sales[0]!.payments.map((p) => [p.method, Number(p.amount)]).sort()).toEqual([
+    expect(sales[0].paymentMethod).toBe("split");
+    expect(sales[0].payments.map((p) => [p.method, Number(p.amount)]).sort()).toEqual([
       ["cash", 450],
       ["upi", 600],
     ]);
@@ -97,7 +97,7 @@ describe("Sales — a whole bill in one request (integration)", () => {
       .set("Authorization", `Bearer ${token}`);
     const printed = (billRes.body as Envelope<{ billRef: string; total: number; gst: { amount: number } }>)
       .data;
-    expect(printed.billRef).toBe(sales[0]!.saleRef);
+    expect(printed.billRef).toBe(sales[0].saleRef);
     expect(printed.total).toBe(6300);
     expect(printed.gst.amount).toBe(300);
   });
@@ -117,7 +117,7 @@ describe("Sales — a whole bill in one request (integration)", () => {
     expect(res.status).toBe(400);
     expect(JSON.stringify(res.body)).toContain(ids[1]);
     expect(await testApp.prisma.saleRecord.count({ where: { billId } })).toBe(0);
-    const untouched = await testApp.prisma.saree.findMany({ where: { id: { in: [ids[0]!, ids[2]!] } } });
+    const untouched = await testApp.prisma.saree.findMany({ where: { id: { in: [ids[0], ids[2]] } } });
     expect(untouched.every((s) => s.status === "UNSOLD")).toBe(true);
   });
 
