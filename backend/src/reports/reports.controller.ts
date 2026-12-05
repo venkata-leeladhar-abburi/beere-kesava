@@ -60,6 +60,11 @@ export class ReportsController {
     return this.reportsService.getCustomerReport();
   }
 
+  @Get("outstanding-stock")
+  getOutstandingStockReport() {
+    return this.reportsService.getOutstandingStockReport();
+  }
+
   @Get("profit-loss")
   getProfitAndLossReport() {
     return this.reportsService.getProfitAndLossReport();

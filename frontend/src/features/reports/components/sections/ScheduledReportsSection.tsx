@@ -56,6 +56,9 @@ const SCHEDULES_PAGE_SIZE = 6;
 // Retail but got a Bulk Order report").
 const REPORT_TYPES = [
   "Saree Production Report",
+  // Built by the backend's outstanding-stock-workbook.ts: stock per supplier
+  // and per weaver, best sellers first. Must match OUTSTANDING_STOCK_REPORT_NAME.
+  "Outstanding Stock Report",
   "Retail Sales Report",
   "Wholesale Sales Report",
   "Overdue & Alerts Report",

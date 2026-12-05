@@ -12,6 +12,7 @@ import { PrismaService } from "../prisma/prisma.service";
 import { OVERDUE_THRESHOLD_DAYS } from "../finance-jobs/overdue-payments.service";
 import { AuditLogService } from "../audit-log/audit-log.service";
 import { computeNextRunAt, listUpcomingRuns, parseDeliveryTime } from "./report-schedule-timing";
+import { buildOutstandingStockReport, type OutstandingStockReport } from "./outstanding-stock-report";
 
 export interface CreateScheduleDto {
   reportName: string;
@@ -443,6 +444,150 @@ export class ReportsService {
       totalPaid: rows.reduce((sum, r) => sum + r.amount, 0),
       totalDeducted: rows.reduce((sum, r) => sum + r.deduction, 0),
     };
+  }
+
+  /**
+   * Stock still with us, per supplier and per weaver, best sellers first —
+   * see outstanding-stock-report.ts for the ranking and the piece rules.
+   *
+   * Read-only. Loads the same rows the Outstanding screen builds its view
+   * from (every purchase line, every QC-passed weaver saree, every sale,
+   * return and wholesale dispatch piece) and hands them to the pure builder.
+   */
+  async getOutstandingStockReport(now = new Date()): Promise<OutstandingStockReport> {
+    const [purchases, woven, sales, returns, dispatches] = await Promise.all([
+      this.prisma.purchase.findMany({
+        select: {
+          id: true,
+          supplierName: true,
+          location: true,
+          date: true,
+          invoiceNumber: true,
+          supplier: { select: { name: true, city: true, state: true } },
+          sareeLines: {
+            select: {
+              code: true,
+              quantity: true,
+              returnedQuantity: true,
+              returnedPieceNos: true,
+              price: true,
+              sellPercent: true,
+              sareeType: true,
+              color: true,
+            },
+          },
+        },
+      }),
+      // Weaver sarees exactly as InventoryService.findWoven picks them —
+      // QC-passed, with a saree id, not held as damaged — minus the factory
+      // looms, which are our own production and not a weaver's. Latest QC
+      // date per saree via LATERAL, column by column (some legacy QC photos
+      // are inline base64 and must never be pulled).
+      this.prisma.$queryRaw<
+        {
+          sareeId: string;
+          weaverId: string | null;
+          weaverFirstName: string | null;
+          weaverLastName: string | null;
+          weaverCode: string | null;
+          weaverVillage: string | null;
+          batchId: string;
+          designCode: string | null;
+          sareeTypeCode: string | null;
+          sareeTypeName: string | null;
+          receivedSellingPrice: Prisma.Decimal | null;
+          retailPrice: Prisma.Decimal | null;
+          createdAt: Date;
+          qcDate: Date | null;
+        }[]
+      >`
+        SELECT b."sareeId", b."weaverId", b."batchId", b."designCode", b."sareeTypeCode", b."createdAt",
+               b."receivedSellingPrice",
+               w."firstName" AS "weaverFirstName", w."lastName" AS "weaverLastName",
+               w."code" AS "weaverCode", w."village" AS "weaverVillage",
+               st."type" AS "sareeTypeName", st."retailPrice",
+               q."qcDate"
+        FROM "BatchSareeRow" b
+        LEFT JOIN "Weaver" w ON w."id" = b."weaverId"
+        LEFT JOIN "SareeTypeRate" st ON st."code" = b."sareeTypeCode"
+        LEFT JOIN LATERAL (
+          SELECT "qcDate" FROM "QcRecord"
+          WHERE "sareeId" = b."sareeId" ORDER BY "qcDate" DESC LIMIT 1
+        ) q ON true
+        WHERE b."qcPassed" = true
+          AND b."sareeId" IS NOT NULL
+          AND b."factoryLoomId" IS NULL
+          AND (b."recipientType" IS NULL OR b."recipientType"::text <> 'FACTORY_LOOM')
+          AND NOT EXISTS (
+            SELECT 1 FROM "InventoryRecord" i
+            WHERE i."sareeId" = b."sareeId" AND i."status" = 'DAMAGED_REVIEW_NEEDED'
+          )`,
+      this.prisma.saleRecord.findMany({
+        select: { sareeId: true, date: true, channel: true, amount: true },
+      }),
+      this.prisma.returnRecord.findMany({
+        select: { sareeId: true, createdAt: true, restocked: true },
+      }),
+      // Same per-piece amount as DispatchService.listWholesalePieces: the
+      // pre-GST subtotal shared equally across the pieces on the dispatch.
+      this.prisma.dispatchRecord.findMany({
+        where: { type: DispatchType.WHOLESALE },
+        select: { dispatchDate: true, totalAmount: true, sarees: { select: { sareeId: true } } },
+      }),
+    ]);
+
+    return buildOutstandingStockReport({
+      now,
+      purchases: purchases.map((p) => ({
+        id: p.id,
+        supplierName: p.supplier?.name ?? p.supplierName ?? "External Supplier",
+        location:
+          p.location ??
+          (p.supplier ? [p.supplier.city, p.supplier.state].filter(Boolean).join(", ") : ""),
+        date: p.date,
+        invoiceNumber: p.invoiceNumber,
+        lines: p.sareeLines.map((l) => ({
+          code: l.code,
+          quantity: l.quantity,
+          returnedQuantity: l.returnedQuantity,
+          returnedPieceNos: l.returnedPieceNos,
+          price: Number(l.price),
+          sellPercent: Number(l.sellPercent),
+          sareeType: l.sareeType,
+          color: l.color,
+        })),
+      })),
+      woven: woven.map((w) => ({
+        sareeId: w.sareeId,
+        weaverId: w.weaverId,
+        weaverName:
+          w.weaverFirstName != null ? `${w.weaverFirstName} ${w.weaverLastName ?? ""}`.trim() : null,
+        weaverCode: w.weaverCode,
+        weaverVillage: w.weaverVillage,
+        batchId: w.batchId,
+        designCode: w.designCode,
+        sareeType:
+          w.sareeTypeName != null ? `${w.sareeTypeCode} · ${w.sareeTypeName}` : w.sareeTypeCode,
+        sellingPrice:
+          w.receivedSellingPrice != null
+            ? Number(w.receivedSellingPrice)
+            : w.retailPrice != null
+              ? Number(w.retailPrice)
+              : null,
+        inSince: w.qcDate ?? w.createdAt,
+      })),
+      sales: sales.map((s) => ({
+        sareeId: s.sareeId,
+        date: s.date,
+        channel: s.channel === SalesChannel.WHOLESALE ? "WHOLESALE" : "RETAIL",
+        amount: Number(s.amount),
+      })),
+      returns: returns.map((r) => ({ sareeId: r.sareeId, date: r.createdAt, restocked: r.restocked })),
+      wholesalePieces: dispatches.flatMap((d) => {
+        const amount = d.sarees.length ? Math.round((Number(d.totalAmount) / d.sarees.length) * 100) / 100 : 0;
+        return d.sarees.map((s) => ({ sareeId: s.sareeId, date: d.dispatchDate, amount }));
+      }),
+    });
   }
 
   /** Every registered customer — who they are, what type, when they joined,

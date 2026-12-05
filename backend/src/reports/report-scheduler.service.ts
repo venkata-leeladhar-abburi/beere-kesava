@@ -7,6 +7,8 @@ import { WhatsAppService } from "../whatsapp/whatsapp.service";
 import { computeNextRunAt } from "./report-schedule-timing";
 import { buildReportWorkbook, XLSX_MIME_TYPE } from "./report-workbook";
 import { ReportsService } from "./reports.service";
+import { OUTSTANDING_STOCK_REPORT_NAME, type OutstandingStockReport } from "./outstanding-stock-report";
+import { buildOutstandingStockWorkbook } from "./outstanding-stock-workbook";
 
 /**
  * Maps a ScheduledReport.reportName to the ReportsService method(s) that
@@ -33,7 +35,28 @@ const REPORT_NAME_HANDLERS: Record<string, (svc: ReportsService) => Promise<unkn
   "Weaver Payment Report": (svc) => svc.getWeaverPaymentReport(),
   "Customer Report": (svc) => svc.getCustomerReport(),
   "Profit & Loss Report": (svc) => svc.getProfitAndLossReport(),
+  [OUTSTANDING_STOCK_REPORT_NAME]: (svc) => svc.getOutstandingStockReport(),
 };
+
+/**
+ * Reports whose order and grouping are the point get their own workbook
+ * layout; every other report goes through the generic buildReportWorkbook
+ * walker, which lays out flat tables.
+ */
+const CUSTOM_WORKBOOKS: Record<string, (data: unknown) => Promise<Buffer>> = {
+  [OUTSTANDING_STOCK_REPORT_NAME]: (data) => buildOutstandingStockWorkbook(data as OutstandingStockReport),
+};
+
+/** The .xlsx a scheduled report is delivered as. Exported for scripts/send-sample-report.ts. */
+export function buildScheduledWorkbook(reportName: string, data: unknown): Promise<Buffer> {
+  const custom = CUSTOM_WORKBOOKS[reportName];
+  return custom ? custom(data) : buildReportWorkbook(reportName, data);
+}
+
+/** The data behind a report name, or undefined when it has no handler. */
+export function loadReportData(reportName: string, svc: ReportsService): Promise<unknown> | undefined {
+  return REPORT_NAME_HANDLERS[reportName]?.(svc);
+}
 
 /**
  * Polls active ScheduledReport rows every 15 minutes and generates the
@@ -218,7 +241,7 @@ export class ReportSchedulerService {
 
     try {
       const now = new Date();
-      const workbook = await buildReportWorkbook(schedule.reportName, reportData);
+      const workbook = await buildScheduledWorkbook(schedule.reportName, reportData);
       const key = await this.storage.uploadBuffer(workbook, XLSX_MIME_TYPE, "documents");
       const url = await this.storage.resolveUrl(key.replace(/^\/uploads\//, ""));
 
